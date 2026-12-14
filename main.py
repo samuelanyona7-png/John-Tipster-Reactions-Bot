@@ -50,7 +50,7 @@ ADMIN_USER_ID = env_str("ADMIN_USER_ID")
 ADMIN_DASHBOARD_PASSWORD = env_str("ADMIN_DASHBOARD_PASSWORD")
 CHANNEL_ID = env_str("CHANNEL_ID")
 VIP_CHANNEL_ID = env_str("VIP_CHANNEL_ID")
-MAIN_CHANNEL_URL = env_str("MAIN_CHANNEL_URL")
+MAIN_CHANNEL_URL = env_str("MAIN_CHANNEL_URL", "https://t.me/+zqdXCEU7Q6YxZDc0")
 WEBHOOK_SECRET = env_str("WEBHOOK_SECRET")
 
 PAYHERO_AUTH_TOKEN = env_str("PAYHERO_AUTH_TOKEN")
@@ -70,8 +70,8 @@ EXCHANGE_RATE_API_KEY = env_str("EXCHANGE_RATE_API_KEY")
 FOOTBALL_DATA_TOKEN = env_str("FOOTBALL_DATA_TOKEN") or env_str("FOOTBALL_API_KEY")  # legacy fallback
 AI_API_KEY = env_str("OPENAI_API_KEY") or env_str("AI_API_KEY")
 AI_MODEL = env_str("AI_MODEL", "gpt-6-luna")
-AI_DAILY_LIMIT = max(1, min(30, int(env_str("AI_DAILY_LIMIT", "5") or "5")))
-AI_ADMIN_DAILY_LIMIT = max(1, min(100, int(env_str("AI_ADMIN_DAILY_LIMIT", "20") or "20")))
+AI_DAILY_LIMIT = max(1, min(500, int(env_str("AI_DAILY_LIMIT", "500") or "500")))
+# Admin AI has no application-level daily request cap; provider billing/rate limits still apply.
 
 PUBLIC_URL = env_str("RENDER_EXTERNAL_URL") or env_str("PUBLIC_URL")
 if PUBLIC_URL and not PUBLIC_URL.startswith(("http://", "https://")):
@@ -421,7 +421,7 @@ def init_db():
 
         defaults = {
             "main_channel_id": CHANNEL_ID, "vip_channel_id": VIP_CHANNEL_ID,
-            "main_channel_url": MAIN_CHANNEL_URL or (f"https://t.me/{CHANNEL_ID.lstrip('@')}" if CHANNEL_ID.startswith("@") else ""),
+            "main_channel_url": MAIN_CHANNEL_URL or (f"https://t.me/{CHANNEL_ID.lstrip('@')}" if CHANNEL_ID.startswith("@") else "https://t.me/+zqdXCEU7Q6YxZDc0"),
             "payhero_channel_id": PAYHERO_CHANNEL_ID, "env_payhero_channel_id": PAYHERO_CHANNEL_ID,
             "mpesa_till_number": DEFAULT_MPESA_TILL, "airtel_money_number": DEFAULT_AIRTEL_NUMBER,
             "auto_confirm_screenshot": "0", "referral_reward_days": "2",
@@ -434,6 +434,8 @@ def init_db():
         }
         for k, v in defaults.items():
             db.execute("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING", (k, v))
+        # Ensure the official channel invite is available on existing installations too.
+        db.execute("UPDATE app_settings SET value=? WHERE key='main_channel_url' AND (value IS NULL OR value='')", ("https://t.me/+zqdXCEU7Q6YxZDc0",))
 
         prev_ph = db.execute("SELECT value FROM app_settings WHERE key='env_payhero_channel_id'").fetchone()
         if PAYHERO_CHANNEL_ID and (not prev_ph or prev_ph["value"] != PAYHERO_CHANNEL_ID):
@@ -946,7 +948,7 @@ async def start_wallet_deposit(user_id, phone, amount):
 
 
 def main_menu_keyboard(user_id=None):
-    ch_url = get_setting("main_channel_url") or get_website_url()
+    ch_url = get_setting("main_channel_url") or MAIN_CHANNEL_URL or "https://t.me/+zqdXCEU7Q6YxZDc0"
     portal_url = PUBLIC_URL.rstrip("/") + "/app"
     portal_btn = {"text": "🌐 Web Portal", "web_app": {"url": portal_url}, "style": "primary"} if portal_url.startswith("https://") else {"text": "🌐 Web Portal", "url": portal_url, "style": "primary"}
     rows = [
@@ -2258,7 +2260,7 @@ async def show_admin_market_orders(chat_id, message_id=None):
 
 
 async def show_country_welcome(chat_id):
-    await send_message(chat_id, "🌍 <b>Welcome to Prime Tips Empire!</b>\n\nChoose your country/region to load the right plans & payment methods:", country_welcome_keyboard())
+    await send_message(chat_id, "🌍 <b>Welcome to Prime Tips Empire!</b>\n\nChoose your country/region to load the right plans & payment methods:\n\n📢 Join our official channel for free tips and updates:", {"inline_keyboard": country_welcome_keyboard()["inline_keyboard"] + [[{"text": "📢 JOIN PRIME TIPS CHANNEL", "url": MAIN_CHANNEL_URL, "style": "primary"}]]})
 
 
 async def request_country_confirmation(chat_id, user_id, pending_action="vip"):
@@ -2577,12 +2579,14 @@ async def ask_openai_for_bot(user_id, question, mode="public"):
     if len(question) > 1800:
         return "Please keep your question under 1,800 characters."
 
-    limit = AI_ADMIN_DAILY_LIMIT if mode == "admin" else AI_DAILY_LIMIT
     day_start = datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00+00:00")
     with connect_db() as db:
-        used = db.execute("SELECT COUNT(*) AS n FROM ai_usage WHERE user_id=? AND mode=? AND created_at>=?", (int(user_id), mode, day_start)).fetchone()
-        if int(used["n"] if used else 0) >= limit:
-            return f"⏳ Daily AI limit reached ({limit} requests). Please try again tomorrow."
+        if mode != "admin":
+            # One shared allowance for all public users, not 500 per individual.
+            used = db.execute("SELECT COUNT(*) AS n FROM ai_usage WHERE mode='public' AND created_at>=?", (day_start,)).fetchone()
+            if int(used["n"] if used else 0) >= AI_DAILY_LIMIT:
+                return f"⏳ The shared public AI allowance ({AI_DAILY_LIMIT} questions today) has been used. Please try again tomorrow."
+        # Admin questions are logged for audit/cost monitoring but have no app-level daily cap.
         db.execute("INSERT INTO ai_usage(user_id,mode,created_at) VALUES(?,?,?)", (int(user_id), mode, utcnow().isoformat()))
 
     if mode == "admin":
@@ -2710,10 +2714,10 @@ async def handle_message(message):
                 "Example: <code>/football Analyse Arsenal vs Chelsea</code>\n"
                 "🗣️ <b>/ask</b> — Another way to ask the Football AI.\n"
                 "👤 Use <code>/start</code> to open the main menu.\n\n"
-                "Football AI limit: 5 questions per day. AI answers are analysis, not guaranteed betting results."
+                "Football AI: 500 shared questions per day across all public users. AI answers are analysis, not guaranteed betting results."
             )
             if is_admin_private_chat(uid, cid, ctype):
-                help_text += "\n\n🛠️ <b>/adminai</b> followed by a question — Private admin assistant (20 questions per day)."
+                help_text += "\n\n🛠️ <b>/adminai</b> followed by a question — Private admin assistant (no application-level daily cap; provider billing and rate limits still apply)."
             await send_message(cid, help_text)
             return
         if cmd == "/start":
