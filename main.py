@@ -127,6 +127,7 @@ _album_reaction_tasks = {}
 # five-minute clock refresh to reduce repeated web-search calls.
 FOOTBALL_TIMEZONE = "Africa/Nairobi"
 VIP_KICKOFF_REMINDER_LEAD = timedelta(minutes=30)
+ALBUM_REACTION_QUIET_SECONDS = 0.8
 FOOTBALL_FEED_REFRESH_SECONDS = 900  # 15 minutes; suitable for a low-quota API plan
 PINNED_HEADER_MAX_EVENTS = 8
 FOOTBALL_LEAGUE_PRIORITY = {
@@ -6182,10 +6183,10 @@ async def export_csv_backups(chat_id):
 async def _send_album_reaction_panel_after_delay(media_group_id, channel_id):
     """Wait for all media_group channel_post updates, then add one panel after the album."""
     group_key = str(media_group_id)
+    current_task = asyncio.current_task()
     try:
-        # Channel albums normally arrive as a burst of updates. Running this in
-        # a background task prevents the update queue from blocking on the wait.
-        await asyncio.sleep(3.0)
+        # Debounce album items so the panel appears shortly after the final item.
+        await asyncio.sleep(ALBUM_REACTION_QUIET_SECONDS)
         with connect_db() as db:
             group = db.execute(
                 "SELECT first_message_id, channel_id FROM channel_media_groups WHERE media_group_id=?",
@@ -6205,7 +6206,8 @@ async def _send_album_reaction_panel_after_delay(media_group_id, channel_id):
     except Exception:
         log.exception("Failed to add reaction panel for Main Channel album %s", group_key)
     finally:
-        _album_reaction_tasks.pop(group_key, None)
+        if _album_reaction_tasks.get(group_key) is current_task:
+            _album_reaction_tasks.pop(group_key, None)
 
 
 async def handle_channel_post(message):
@@ -6250,11 +6252,13 @@ async def handle_channel_post(message):
                 "SELECT first_message_id FROM channel_media_groups WHERE media_group_id=?",
                 (str(media_group_id),),
             ).fetchone()
-        # Schedule only one delayed panel task per media group. Do not sleep in
-        # this handler: the update worker must continue processing the remaining
-        # album items while the timer runs.
+        # Restart the short quiet-period timer as each album item arrives. Do
+        # not sleep in this handler: the update worker must keep processing.
         group_key = str(media_group_id)
-        if group and group_key not in _album_reaction_tasks:
+        if group:
+            previous_task = _album_reaction_tasks.get(group_key)
+            if previous_task:
+                previous_task.cancel()
             _album_reaction_tasks[group_key] = asyncio.create_task(
                 _send_album_reaction_panel_after_delay(group_key, channel_id)
             )
