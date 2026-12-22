@@ -1027,16 +1027,7 @@ def currency_manual_keyboard():
 
 
 def local_plans_keyboard(disp_curr="KES", user_id=None):
-    with connect_db() as db:
-        plans = db.execute("SELECT * FROM plans ORDER BY price").fetchall()
-    smap = {"daily": "success", "weekly": "primary", "monthly": "primary", "premium": "danger", "lifetime": "danger"}
     rows = []
-    for p in plans:
-        dur = "Lifetime" if p["is_lifetime"] else f"{p['days']}d"
-        ov = country_price_override(user_id, "plan", p["name"])
-        p_str = country_price_display(ov["amount"], ov["currency"]) if ov else format_converted_price(p["price"], disp_curr)[0]
-        title = p["title"] or p["name"].title()
-        rows.append([{"text": f"👑 {title} ({dur}) — {p_str}", "callback_data": f"plan:{p['name']}", "style": smap.get(p["name"], "primary")}])
     if flexible_vip_config()["enabled"]:
         rows.append([{"text": "💳 Choose Your VIP Amount · M-Pesa", "callback_data": "vip:flex_start", "style": "danger"}])
     rows.append([{"text": "🌍 Switch to International Plans ($ USD)", "callback_data": "menu:vip_intl", "style": "primary"}])
@@ -3038,20 +3029,17 @@ async def show_accumulator_builder(chat_id, user_id):
 
 
 async def show_vip_purchase_plans(chat_id, user_id):
-    with connect_db() as db:
-        plans = db.execute("SELECT name,title,price,days FROM plans WHERE name IN ('daily','weekly','monthly','premium') AND is_active=1 ORDER BY CASE name WHEN 'daily' THEN 1 WHEN 'weekly' THEN 2 WHEN 'monthly' THEN 3 ELSE 4 END").fetchall()
-    labels = {"daily":"Daily · 1 day", "weekly":"Weekly · 7 days", "monthly":"Monthly · 30 days", "premium":"Quarterly · 90 days"}
-    rows = [[{"text":f"{labels.get(r['name'],r['title'])} — KSh {int(r['price']):,}","callback_data":f"vip:buy:{r['name']}","style":"success"}] for r in plans]
     config = flexible_vip_config()
+    rows = []
     if config["enabled"]:
         rows.append([{"text": "💳 Choose Your VIP Amount · M-Pesa", "callback_data": "vip:flex_start", "style": "danger"}])
     rows += [[{"text":"🏠 Main Menu","callback_data":"menu:home"}]]
     flexible_note = (
-        f"\n\n<b>Flexible VIP:</b> Pay any amount from KSh {config['minimum']:,}. "
+        f"Pay any amount from KSh {config['minimum']:,}. "
         f"KSh {config['weekly_price']:,} is the basis for 7 days of access."
-        if config["enabled"] else ""
+        if config["enabled"] else "Flexible M-Pesa VIP payments are currently unavailable."
     )
-    await send_message(chat_id, "💎 <b>JOIN PRIME TIPS VIP</b>\nChoose a plan or enter your own amount. Payment is verified before channel access is granted." + flexible_note, {"inline_keyboard":rows})
+    await send_message(chat_id, "💎 <b>JOIN PRIME TIPS VIP</b>\n\n" + flexible_note + "\n\nPayment is verified before channel access is granted.", {"inline_keyboard":rows})
 
 
 async def show_access_menu(chat_id, user_id):
@@ -3106,16 +3094,15 @@ async def show_vip_screen(chat_id, user_id, force_scope=None):
         await send_message(chat_id, f"🌍 <b>{PROJECT_NAME} — INTERNATIONAL VIP PLANS</b>\n<i>Global USD Pricing • Isolated Crypto & Intl Payments</i>\n\n{det}", intl_plans_keyboard(dc, user_id))
         return
     c = COUNTRIES.get(prefs["country"], COUNTRIES["KE"])
-    with connect_db() as db:
-        plans = db.execute("SELECT * FROM plans ORDER BY price").fetchall()
-    det = "\n".join(f"👑 <b>{html_escape(p['title'])}</b> — <b>{country_price_display(country_price_override(user_id, 'plan', p['name'])['amount'], country_price_override(user_id, 'plan', p['name'])['currency']) if country_price_override(user_id, 'plan', p['name']) else format_converted_price(p['price'], prefs['currency'])[0]}</b>\n<i>   {html_escape(p['benefits'])}</i>" for p in plans)
     config = flexible_vip_config()
     flexible_note = (
-        f"\n\n<b>Flexible M-Pesa VIP:</b> Choose any amount from KSh "
+        f"<b>Flexible M-Pesa VIP:</b> Choose any amount from KSh "
         f"{config['minimum']:,}. KSh {config['weekly_price']:,} = 7 days."
         if config["enabled"] else ""
     )
-    await send_message(chat_id, f"👑 <b>{PROJECT_NAME} — LOCAL VIP</b> ({c['flag']} {c['name']})\n\n{det}{flexible_note}", local_plans_keyboard(prefs["currency"], user_id))
+    if not config["enabled"]:
+        flexible_note = "Flexible M-Pesa VIP payments are currently unavailable."
+    await send_message(chat_id, f"👑 <b>{PROJECT_NAME} — LOCAL VIP</b> ({c['flag']} {c['name']})\n\n{flexible_note}", local_plans_keyboard(prefs["currency"], user_id))
 
 
 async def show_stats_and_results(chat_id, user_id, only_settled=False):
