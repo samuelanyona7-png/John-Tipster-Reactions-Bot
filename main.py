@@ -486,13 +486,13 @@ def init_db():
             db.execute("INSERT INTO plans(name,title,price,days,benefits,is_lifetime) VALUES(?,?,?,?,?,?) ON CONFLICT(name) DO NOTHING", row)
 
         for row in [
-            ("intl_daily", "Global Daily VIP", 5.0, 1, "24 Hours Global VIP access", 0, 1),
             ("intl_weekly", "Global Weekly VIP", 15.0, 7, "7 Days Global VIP access", 0, 1),
             ("intl_monthly", "Global Monthly VIP", 40.0, 30, "30 Days Global VIP access • Best value", 0, 1),
             ("intl_premium", "Global Premium VIP", 99.0, 90, "90 Days Global VIP access", 0, 1),
             ("intl_lifetime", "Global Lifetime VIP", 299.0, 36500, "Permanent Global VIP access", 1, 1),
         ]:
             db.execute("INSERT INTO intl_plans(name,title,price_usd,days,benefits,is_lifetime,is_active) VALUES(?,?,?,?,?,?,?) ON CONFLICT(name) DO NOTHING", row)
+        db.execute("DELETE FROM intl_plans WHERE name='intl_daily'")
 
         defaults = {
             "main_channel_id": CHANNEL_ID, "vip_channel_id": VIP_CHANNEL_ID,
@@ -522,13 +522,13 @@ def init_db():
         if not db.execute("SELECT value FROM app_settings WHERE key='seeded_ticket_buttons'").fetchone():
             for lbl, url, bt, p, ip, d, desc, st in [
                 ("🔵 Get Blue Ticket", "", "TICKET", 500, 10.0, 1, "Blue VIP Ticket — High-confidence picks", "primary"),
-                ("🎫 Get Daily Ticket", "", "TICKET", 200, 5.0, 1, "Daily Ticket — Today's top selections", "success"),
                 ("🥇 Golden Ticket", "", "TICKET", 1000, 20.0, 3, "Golden VIP Ticket — Premium multi-match slip", "danger"),
                 ("🇲🇰 Get Macedonia Ticket", "", "TICKET", 1500, 25.0, 1, "Macedonia Special Ticket — Exclusive fixture", "primary"),
                 ("🇪🇺 Euro Ticket", "", "TICKET", 800, 15.0, 1, "European Leagues Ticket — Top Euro picks", "success"),
             ]:
                 db.execute("INSERT INTO custom_buttons(label,url,button_type,price,intl_price_usd,days,description,style,is_active) VALUES(?,?,?,?,?,?,?,?,1)", (lbl, url, bt, p, ip, d, desc, st))
             db.execute("INSERT INTO app_settings(key,value) VALUES('seeded_ticket_buttons','1') ON CONFLICT(key) DO UPDATE SET value='1'")
+        db.execute("DELETE FROM custom_buttons WHERE label=? AND button_type='TICKET' AND price=? AND intl_price_usd=? AND days=?", ("🎫 Get Daily Ticket", 200, 5.0, 1))
         db.execute("INSERT INTO exchange_rates(currency,rate_from_kes,updated_at) VALUES('KES',1.0,?) ON CONFLICT(currency) DO NOTHING", (utcnow().isoformat(),))
         db.execute("UPDATE plans SET title='Quarterly VIP', benefits='90 Days VIP access • Quarterly membership' WHERE name='premium' AND title='Premium VIP'")
         for sk, sv in {"ai_daily_limit":"500", "access_buttons_text":"JOIN VIP"}.items():
@@ -2702,20 +2702,27 @@ async def send_offer_ticket_media(user_id, offer_key, title, receipt=None):
     return sent
 
 
-async def give_vip_access(user_id, plan_name, days_override=None, receipt=None, is_lifetime_override=False, title_override=None):
-    if days_override is not None:
+async def give_vip_access(user_id, plan_name, days_override=None, receipt=None, is_lifetime_override=False, title_override=None, duration_seconds_override=None):
+    if duration_seconds_override is not None:
+        days = 0
+        duration_seconds = int(duration_seconds_override)
+        display_title = title_override or f"Manual VIP · {duration_seconds // 3600} hours"
+        is_lt = 0
+    elif days_override is not None:
         days, display_title, is_lt = int(days_override), title_override or f"{days_override}-Day VIP", 1 if is_lifetime_override else 0
+        duration_seconds = days * 24 * 60 * 60
     else:
         offer = resolve_offer(plan_name)
         if not offer:
             return
         days, display_title, is_lt = int(offer["days"]), title_override or offer["title"], int(offer["is_lifetime"])
+        duration_seconds = days * 24 * 60 * 60
 
     contact_url = get_setting("admin_contact_url", f"https://t.me/{BRAND_TAG.lstrip('@')}")
     rline = f"🧾 Receipt: <code>{html_escape(receipt)}</code>\n" if receipt else ""
     dm = await send_offer_ticket_media(user_id, plan_name, display_title, receipt=receipt)
 
-    if days <= 0 and not is_lt:
+    if days <= 0 and not is_lt and duration_seconds_override is None:
         note = f"🖼️ Delivered <b>{dm}</b> ticket image(s) above!" if dm > 0 else f"✅ Payment confirmed! Admin ({BRAND_TAG}) notified."
         await send_message(user_id, f"🎉 <b>PAYMENT CONFIRMED!</b>\n👑 <b>{PROJECT_NAME}</b>\n🎫 <b>{html_escape(display_title)}</b>\n{rline}\n{note}", {"inline_keyboard": [[{"text": f"💬 Contact {BRAND_TAG}", "url": contact_url, "style": "success"}], [{"text": "🏠 Main Menu", "callback_data": "menu:home", "style": "primary"}]]})
         return
@@ -2727,7 +2734,7 @@ async def give_vip_access(user_id, plan_name, days_override=None, receipt=None, 
         expiry = datetime(2099, 12, 31, 23, 59, tzinfo=timezone.utc)
     else:
         start = max(now, parse_utc(ex["expires_at"])) if (ex and ex["status"] == "ACTIVE" and not ex["is_lifetime"]) else now
-        expiry = start + timedelta(days=days)
+        expiry = start + (timedelta(seconds=duration_seconds) if duration_seconds_override is not None else timedelta(days=days))
     with connect_db() as db:
         db.execute("INSERT INTO subscriptions(user_id,plan,expires_at,status,is_lifetime,reminded,manual_grant,grace_until) VALUES(?,?,?,'ACTIVE',?,0,0,NULL) ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan, expires_at=excluded.expires_at, status='ACTIVE', is_lifetime=excluded.is_lifetime, reminded=0, manual_grant=0, grace_until=NULL", (user_id, plan_name, expiry.isoformat(), is_lt))
         linked = db.execute("SELECT id FROM web_users WHERE telegram_user_id=?", (user_id,)).fetchone()
@@ -4371,8 +4378,11 @@ async def handle_message(message):
                 target_id = int(text)
                 clear_session(uid)
                 kb = {"inline_keyboard": [
-                    [{"text": "1 Week", "callback_data": f"admin:vip_grant_days:{target_id}:7"}, {"text": "2 Weeks", "callback_data": f"admin:vip_grant_days:{target_id}:14"}],
-                    [{"text": "1 Month", "callback_data": f"admin:vip_grant_days:{target_id}:30"}],
+                    [{"text": "1 Hour", "callback_data": f"admin:vip_grant_duration:{target_id}:3600"}, {"text": "6 Hours", "callback_data": f"admin:vip_grant_duration:{target_id}:21600"}],
+                    [{"text": "12 Hours", "callback_data": f"admin:vip_grant_duration:{target_id}:43200"}, {"text": "24 Hours", "callback_data": f"admin:vip_grant_duration:{target_id}:86400"}],
+                    [{"text": "2 Days", "callback_data": f"admin:vip_grant_duration:{target_id}:172800"}],
+                    [{"text": "1 Week", "callback_data": f"admin:vip_grant_duration:{target_id}:604800"}, {"text": "2 Weeks", "callback_data": f"admin:vip_grant_duration:{target_id}:1209600"}],
+                    [{"text": "1 Month", "callback_data": f"admin:vip_grant_duration:{target_id}:2592000"}, {"text": "90 Days", "callback_data": f"admin:vip_grant_duration:{target_id}:7776000"}],
                     [{"text": "❌ Cancel", "callback_data": "admin:vip_manager"}],
                 ]}
                 await send_message(cid, f"Choose manual VIP duration for <code>{target_id}</code>:", kb)
@@ -5382,7 +5392,39 @@ async def handle_callback(query):
         elif act == "vip_add":
             set_session(uid, "WAIT_MANUAL_VIP_USER")
             await send_message(cid, "👑 <b>ADD MANUAL VIP MEMBER</b>\n\nSend the member's numeric Telegram user ID. They must have started a private chat with the bot to receive the VIP invite and expiry reminders. Send /cancel to stop.")
-        elif act == "vip_grant_days" and len(parts) == 4 and parts[2].isdigit() and parts[3] in ("7", "14", "30"):
+        elif act == "vip_grant_duration" and len(parts) == 4 and parts[2].isdigit() and parts[3].isdigit():
+            target_id, duration_seconds = int(parts[2]), int(parts[3])
+            duration_options = {
+                3600: ("1 Hour", "1 hour"),
+                21600: ("6 Hours", "6 hours"),
+                43200: ("12 Hours", "12 hours"),
+                86400: ("24 Hours", "24 hours"),
+                172800: ("2 Days", "2 days"),
+                604800: ("1 Week", "7 days"),
+                1209600: ("2 Weeks", "14 days"),
+                2592000: ("1 Month", "30 days"),
+                7776000: ("90 Days", "90 days"),
+            }
+            if duration_seconds not in duration_options:
+                await send_message(cid, "❌ Invalid manual VIP duration.")
+            else:
+                duration_label, duration_text = duration_options[duration_seconds]
+                try:
+                    await give_vip_access(
+                        target_id,
+                        f"manual_{duration_seconds}s",
+                        duration_seconds_override=duration_seconds,
+                        title_override=f"Manual VIP · {duration_label}",
+                    )
+                    with connect_db() as db:
+                        db.execute("UPDATE subscriptions SET manual_grant=1,grace_until=NULL,reminded=0 WHERE user_id=? AND status='ACTIVE'", (target_id,))
+                    log_audit(uid, "MANUAL_VIP_GRANTED", f"User {target_id} · {duration_text}")
+                    record_unusual_membership_change_alert(uid, target_id, "MANUAL_VIP_GRANTED")
+                    await send_message(cid, f"✅ Manual VIP access granted to <code>{target_id}</code> for <b>{duration_label}</b>. A 24-hour renewal grace period will apply after expiry.", {"inline_keyboard": [[{"text": "👑 VIP Manager", "callback_data": "admin:vip_manager"}]]})
+                except Exception as exc:
+                    log.exception("Manual VIP grant failed")
+                    await send_message(cid, f"❌ Could not grant VIP: <code>{html_escape(str(exc)[:350])}</code>")
+        elif act == "vip_grant_days" and len(parts) == 4 and parts[2].isdigit() and parts[3] in ("7", "14", "30", "90"):
             target_id, days = int(parts[2]), int(parts[3])
             try:
                 await give_vip_access(target_id, f"manual_{days}d", days_override=days, title_override=f"Manual VIP · {days} days")
