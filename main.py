@@ -7186,8 +7186,12 @@ def _firebase_bearer_user(request):
     if not token:
         return None
     try:
-        from google.auth.transport.requests import Request as GoogleAuthRequest
-        from google.oauth2 import id_token as google_id_token
+        try:
+            from google.auth.transport.requests import Request as GoogleAuthRequest
+            from google.oauth2 import id_token as google_id_token
+        except ImportError as exc:
+            log.exception("Firebase verification dependency is missing. Install google-auth[requests] in the Render service environment.")
+            raise HTTPException(503, "Firebase sign-in verification is not installed on the payment server. Please contact the administrator.") from exc
         claims = google_id_token.verify_firebase_token(
             token,
             GoogleAuthRequest(),
@@ -7220,8 +7224,8 @@ def _firebase_bearer_user(request):
     except HTTPException:
         raise
     except Exception as exc:
-        log.warning("Firebase ID token verification failed: %s", exc)
-        raise HTTPException(401, "Your Firebase sign-in token is invalid or expired. Please sign in again.")
+        log.exception("Firebase ID token verification failed (%s): %s", type(exc).__name__, exc)
+        raise HTTPException(401, "Your Firebase sign-in token could not be verified. Please sign out, sign in again, and retry.")
 
 
 def _web_user(request):
@@ -8100,8 +8104,12 @@ def _pte_verified_firebase_claims(request: Request):
         raise HTTPException(401, "Please sign in.")
     token = header.split(" ", 1)[1].strip()
     try:
-        from google.auth.transport.requests import Request as GoogleAuthRequest
-        from google.oauth2 import id_token as google_id_token
+        try:
+            from google.auth.transport.requests import Request as GoogleAuthRequest
+            from google.oauth2 import id_token as google_id_token
+        except ImportError as exc:
+            log.exception("Firebase verification dependency is missing. Install google-auth[requests] in the Render service environment.")
+            raise HTTPException(503, "Firebase sign-in verification is not installed on the payment server. Please contact the administrator.") from exc
         claims = google_id_token.verify_firebase_token(token, GoogleAuthRequest(), audience=FIREBASE_PROJECT_ID)
         if not claims.get("email_verified"):
             raise HTTPException(403, "Verify your email address before using this feature.")
@@ -8109,8 +8117,8 @@ def _pte_verified_firebase_claims(request: Request):
     except HTTPException:
         raise
     except Exception as exc:
-        log.warning("Firebase token validation failed: %s", exc)
-        raise HTTPException(401, "Your sign-in has expired. Please sign in again.")
+        log.exception("Firebase token validation failed (%s): %s", type(exc).__name__, exc)
+        raise HTTPException(401, "Your sign-in could not be verified. Please sign out, sign in again, and retry.")
 
 
 def _pte_require_admin(request: Request):
