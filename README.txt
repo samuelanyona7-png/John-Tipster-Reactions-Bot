@@ -1,153 +1,58 @@
-PRIME TIPS EMPIRE
-=================
+PRIME TIPS EMPIRE — prediction appearance and VIP payments
 
-This deployment preserves the existing Telegram reaction, payment, membership,
-prediction, web portal, and admin features. The app is a FastAPI service with
-PostgreSQL persistence and Telegram webhook updates.
+Files updated:
+- index.html: plain-text prediction documents, configurable packages/crypto checkout, customer payment history, and admin VIP/payment screens.
+- main.py: authenticated payment APIs, PayHero verification and idempotent VIP activation, crypto payment submissions/manual review, private proof links, analytics, and WhatsApp Cloud API notifications.
+- firestore.rules: existing payment ledger remains server-only; admins retain access to settings and customer records.
+- storage.rules: prediction backgrounds remain public; cryptocurrency payment screenshots are private to their owner and active admins.
+- firebase.json: deploys the Firestore and Storage rules.
+- render.yaml: Render service environment variables.
+- requirements.txt: includes the QR-code generator used for cryptocurrency wallet addresses.
 
-Render deployment
------------------
+VIP packages:
+If no package list exists—or the untouched legacy Weekly/Monthly/Quarterly defaults are still present—the site uses Daily VIP (KSh 100/1 day), Weekly VIP (KSh 350/7 days), Monthly VIP (KSh 999/30 days, recommended), Quarterly VIP (KSh 2,499/90 days), and Yearly VIP (KSh 7,999/365 days). Administrators can edit prices, durations, benefits, availability and the recommended flag under Admin → Settings. Saving those settings persists the new package list in settings/site.
 
-1. Deploy this repository as a Python web service.
-2. Build command: pip install -r requirements.txt
-3. Start command: uvicorn main:app --host 0.0.0.0 --port $PORT
-4. Configure the required environment variables below.
-5. Attach a persistent Render disk to the web service:
-   - Mount path: /var/data/prime-tips-backups
-   - Size: choose a size that accommodates seven compressed database snapshots.
-6. Set DB_BACKUP_DIR=/var/data/prime-tips-backups.
-7. Set the Render health-check path to /health.
-8. Ensure the Telegram bot is an administrator in both configured channels and
-   has permission to create invite links and remove expired VIP members.
+Payment/security behavior:
+- PayHero checkout continues to use the existing server integration. VIP is granted only after the backend queries PayHero's transaction-status endpoint and verifies success; callbacks alone do not grant access. Provider amounts and merchant references are checked when returned.
+- Cryptocurrency options are configured under Admin → Settings. Configure public receiving addresses, network, the exchange rate in KSh per coin, amount precision, instructions and minimum confirmations. The customer receives a wallet QR code, amount, network and a private screenshot-upload flow.
+- This repository does not contain a blockchain transaction verifier. Cryptocurrency submissions therefore remain pending until an administrator independently verifies the transaction hash, wallet, network, amount and required confirmations, then approves or rejects it. A screenshot or hash by itself never activates VIP.
+- Crypto transaction hashes are reserved server-side to prevent duplicate submissions. Payment proof is stored in a private Firebase Storage path and is only returned to an active admin through a five-minute signed URL. Proof generation is checked before review and approved/rejected evidence is copied into an admin-only archive. Owners may read their own original proof; public reads are denied.
+- VIP grants and payment status changes use Firestore transactions. Renewal time is appended to an active expiry; expired access is not extended from the old expiry. Access checks and the customer dashboard use the stored expiry.
+- WhatsApp notification credentials and the private administrator destination are backend-only. The existing public WhatsApp contact field in Admin → Settings remains a separate public customer-support link. Never put the private notification destination in that public field.
 
-The persistent disk is used only for application-created backup archives.
-Render PostgreSQL provider backups are still recommended as an independent,
-off-service recovery option. A disk attached to one Render service is not an
-off-site backup and does not protect against deleting that disk or service.
+Deployment:
+1. Confirm the Firebase project `time-711de` has Firestore and Firebase Storage enabled and the configured storage bucket exists.
+2. Deploy rules from the repository root:
+   firebase use time-711de
+   firebase deploy --only firestore:rules,storage
+   The Firestore rules keep web_payment_orders and admin_private_settings inaccessible to browser clients. The Storage rules prevent public access to crypto proofs.
+3. Deploy the existing FastAPI service with the Render configuration in render.yaml. The build installs requirements.txt and runs `uvicorn main:app`.
+4. Set these Render service environment variables:
+   - FIREBASE_SERVICE_ACCOUNT_JSON: service-account JSON with Firebase Admin access to Firestore and Storage. Keep it secret.
+   - FIREBASE_STORAGE_BUCKET: the exact Firebase Storage bucket name (the supplied default is time-711de.firebasestorage.app).
+   - PUBLIC_URL: the deployed FastAPI service base URL, used to form the default PayHero callback URL.
+   - PAYHERO_CALLBACK_URL: preferably the full URL `https://<api-host>/payhero/callback`.
+   - CORS_ORIGINS: comma-separated exact frontend origins, including the production domain and any staging domain.
+   - To use the same PayHero account as `main (16).py`, set the same existing `PAYHERO_AUTH_TOKEN` (or `PAYHERO_API_USERNAME` and `PAYHERO_API_PASSWORD`), `PAYHERO_CHANNEL_ID`, and, if required, `PAYHERO_CREDENTIAL_ID` on this service. Keep these values private and configure them as backend environment variables only.
+   - Keep this service's `PAYHERO_CALLBACK_URL` pointed at this service's `/payhero/callback` endpoint. The website and `main (16).py` use separate callback handlers and payment ledgers; this website stores orders in Firebase `web_payment_orders`, not the other app's SQL `web_orders`.
+   - PUBLIC_SITE_URL: public frontend origin used in administrator notification links (defaults to https://primetips.site).
+   - Optional WhatsApp Cloud API values: WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_GRAPH_API_VERSION (for example `v21.0`), WHATSAPP_TEMPLATE_NAME, and WHATSAPP_TEMPLATE_LANGUAGE (default `en_US`). These are secrets/configuration and must remain on the backend.
+5. In index.html, replace PAYMENT_API_BASE with the deployed Render API base URL, then publish the frontend.
+6. Sign into the website with an account whose admins/{uid}.active field is boolean true. Configure packages/crypto under Admin → Settings and configure the private WhatsApp recipient and event switches in Admin → VIP & Payments. Never configure the private notification number in public site settings.
 
-Environment variables
----------------------
+WhatsApp Cloud API setup:
+1. Create/configure a Meta WhatsApp Business Platform app and connect an approved WhatsApp Business phone number. Complete any Meta business verification, phone-number registration and messaging approval that Meta requires.
+2. Create and get approval for a WhatsApp message template in the configured language. The backend sends one body component with nine text placeholders, in this order: customer name; package; amount (KSh and crypto equivalent when relevant); payment method; transaction reference/hash; payment status; UTC date/time; customer account details; secure admin-panel link. Include the static heading “NEW VIP PAYMENT” in the approved template text. The provider template must accept all nine parameters.
+3. Set a backend system-user access token, phone-number ID, Graph API version, exact approved template name and language in Render. In Admin → VIP & Payments, enter the administrator recipient in international format, select notification events, enable notifications, save, and use “Send test notification.”
+4. Message delivery state is recorded on the payment entry and shown to admins. A missing/invalid provider configuration does not reverse or block a verified payment; inspect the delivery status and backend logs.
 
-Required:
+Admin workflows:
+- Admin → VIP & Payments shows KSh revenue, crypto units separately, subscribers and payment history; filter by status and search customer/reference/hash.
+- Use View proof for the short-lived private proof link. Verify crypto details externally before using Approve. Reject, request another screenshot, or return a submission to pending as appropriate; internal notes remain on the payment record.
+- Subscriber entries include active and expired memberships. Extend grants access through the trusted backend; existing user records and authentication are retained.
+- Customers can review package, expiry, remaining access, payment status and payment references under My Dashboard. Pending crypto proofs can be continued from there.
 
-- TELEGRAM_BOT_TOKEN: Telegram bot token.
-- ADMIN_USER_ID: Numeric Telegram owner/admin ID.
-- CHANNEL_ID: Main Telegram channel ID (numeric ID or @username).
-- VIP_CHANNEL_ID: VIP Telegram channel ID.
-- WEBHOOK_SECRET: Secret token used to authenticate Telegram webhook requests;
-  use a random, high-entropy value.
-- DATABASE_URL: Persistent PostgreSQL connection URL. Keep the existing
-  production database URL when upgrading; local SQLite is not supported for
-  Render because its filesystem is ephemeral.
-- PAYHERO_CHANNEL_ID: Numeric PayHero channel ID.
-- PAYHERO_AUTH_TOKEN, or both PAYHERO_API_USERNAME and
-  PAYHERO_API_PASSWORD: PayHero credentials.
-- RENDER_EXTERNAL_URL: Render service URL (preferred), or PUBLIC_URL: public
-  HTTPS service URL used for callbacks and Telegram webhooks.
-
-Recommended:
-
-- DB_BACKUP_DIR: Durable backup directory. On Render, set it to the persistent
-  disk mount path above. Defaults to ./backups for local development.
-- ADMIN_DASHBOARD_PASSWORD: Enables the browser-based admin dashboard.
-- WEB_SESSION_SECRET: Separate random secret for website login cookies. If
-  omitted, WEBHOOK_SECRET is used.
-- VIP_CHANNEL_ID and CHANNEL_ID must stay set to the existing channel IDs.
-- WEBSITE_URL: Public customer website URL.
-- MAIN_CHANNEL_URL: Main channel invitation/public URL.
-- CORS_ORIGINS: Comma-separated allowed website origins.
-
-Optional integrations/settings:
-
-- PAYHERO_CREDENTIAL_ID, PAYHERO_CALLBACK_URL
-- CRYPTAPI_CALLBACK_BASE_URL, CRYPTAPI_CONFIRMATIONS, CRYPTAPI_WALLETS_JSON
-- CRYPTAPI_VERIFY_FILE_NAME, CRYPTAPI_VERIFY_FILE_CONTENT
-- EXCHANGE_RATE_API_KEY
-- OPENAI_API_KEY, AI_MODEL, AI_DAILY_LIMIT
-- TELEGRAM_UPDATE_MAX_ATTEMPTS (default 10)
-
-Never commit environment files, payment credentials, database URLs, webhook
-secrets, or backup archives to GitHub. Set secrets in Render's environment
-settings.
-
-Database migrations and safe upgrade
-------------------------------------
-
-The app runs additive, idempotent migrations in init_db() at startup. Existing
-tables and rows are retained; new tables, indexes, and missing columns are
-created without dropping production data. The flexible VIP payment/pass,
-kickoff reminder, fraud-alert, payment-reference, and worker-related tables
-are additive. Keep the current DATABASE_URL so the app upgrades the existing
-PostgreSQL database rather than creating a new empty database.
-
-Before deploying:
-
-1. Take a PostgreSQL provider snapshot or logical export.
-2. Confirm the current DATABASE_URL and channel/payment environment settings.
-3. Deploy the application. Check /health and the Admin > System Health section.
-4. Review the initial automatic backup and verify it exists on the persistent
-   disk. Backups are created at most once per 24 hours, retained for seven days,
-   and written as compressed CSV table snapshots with a manifest. They contain
-   member, payment, and account data; restrict disk and dashboard access.
-5. Keep an independent provider backup before any schema or account recovery.
-
-Application migrations do not erase or rewrite existing member or payment
-history. Do not manually drop tables or columns as part of this upgrade.
-Automatic startup migrations require a working PostgreSQL connection and the
-existing schema's normal public search path.
-
-Backup recovery
----------------
-
-The archive contains CSV snapshots for every public database table plus a
-manifest. For recovery, create a fresh PostgreSQL database, set DATABASE_URL
-to that database and install the project requirements. Then run:
-
-    python restore_backup.py path\to\pte-db-backup-YYYYMMDDTHHMMSSZ.zip
-
-The script runs the additive application migrations and inserts only rows
-whose primary/unique keys are not already present; it never truncates tables
-or overwrites existing records. It also advances PostgreSQL serial sequences
-after restoring data. Test the restored database before changing the live
-service's DATABASE_URL. Keep a separate provider snapshot for full disaster
-recovery and schema-level recovery.
-
-Testing
--------
-
-Run the local unit tests with:
-
-    python -m unittest discover -v
-
-These tests cover flexible VIP amount/duration calculations, kickoff timezone
-parsing, and additive database-backup creation/restore behavior. Payment
-provider callbacks, Telegram channel actions, production database migrations,
-and Render restarts require deployment credentials/services and must be
-verified in a staging environment before claiming they work end to end.
-
-Operational notes
------------------
-
-- /health checks PostgreSQL, background workers, and backup-worker status.
-- Background tasks re-scan persisted state after restarts; expiry and reminder
-  jobs are not dependent on process memory.
-- Fraud alerts are review signals only. Duplicate payment references are not
-  credited twice; suspected referral/payment activity is sent to the admin.
-  No member is automatically accused, blocked, or permanently banned based on
-  an alert.
-- Render captures application logs from standard output. Critical backup or
-  worker failures are logged and sent to the configured admin where possible.
-- PayHero and Telegram reachability are not probed continuously. Use the
-  existing admin diagnostics and perform a low-value staging test instead.
-- A persistent disk backup is not a substitute for off-site PostgreSQL
-  backups; it is a convenient recovery copy attached to the service.
-
-Main-channel media reaction behavior
-------------------------------------
-
-New media posts in the configured Main Channel receive reaction buttons. For a
-Telegram album, the bot waits briefly in a background task and sends one
-separate reaction panel below the album. Buttons store votes against the first
-album message. Single-media reaction behavior is retained; sticker posts are
-excluded. The bot must be an administrator in the Main Channel, and CHANNEL_ID
-must match the channel.
+Validation and production checks:
+- Python syntax was checked with Pylance. This environment does not have a Python runtime or Firebase/PayHero/WhatsApp credentials, so live provider, Storage-rule deployment, payment callbacks, WhatsApp delivery and admin review could not be exercised here.
+- Before production, use staging credentials/accounts to test PayHero initiation and verified callback, duplicate/out-of-order callbacks, crypto submission with a valid proof, duplicate hashes, an admin proof link, approval/rejection/request-another-screenshot, renewal and expiry, and each WhatsApp notification event.
+- Do not advertise automatic on-chain verification or automatic crypto approval unless a trusted blockchain verifier is separately implemented and configured.
