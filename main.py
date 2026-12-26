@@ -56,6 +56,7 @@ CHANNEL_ID = env_str("CHANNEL_ID")
 VIP_CHANNEL_ID = env_str("VIP_CHANNEL_ID")
 MAIN_CHANNEL_URL = env_str("MAIN_CHANNEL_URL", "https://t.me/+zqdXCEU7Q6YxZDc0")
 WEBHOOK_SECRET = env_str("WEBHOOK_SECRET")
+FIREBASE_PROJECT_ID = env_str("FIREBASE_PROJECT_ID", "time-711de")
 
 PAYHERO_AUTH_TOKEN = env_str("PAYHERO_AUTH_TOKEN")
 PAYHERO_API_USERNAME = env_str("PAYHERO_API_USERNAME")
@@ -86,7 +87,7 @@ DB_PATH = env_str("DB_PATH", "john_tipster.db")
 DB_BACKUP_DIR = env_str("DB_BACKUP_DIR", "backups")
 DB_BACKUP_INTERVAL_HOURS = 24
 DB_BACKUP_RETENTION_DAYS = 7
-CORS_ORIGINS_RAW = env_str("CORS_ORIGINS", "https://primetips.online,https://www.primetips.online")
+CORS_ORIGINS_RAW = env_str("CORS_ORIGINS", "https://primetips.site,https://www.primetips.site,https://primetips.online,https://www.primetips.online")
 
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
@@ -407,6 +408,8 @@ def init_db():
         # Independent browser customers; these tables never reuse Telegram user IDs.
         db.execute("CREATE TABLE IF NOT EXISTS web_users (id %s, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at TEXT NOT NULL)" % pk)
         ensure_column(db, "web_users", "telegram_user_id", "BIGINT")
+        ensure_column(db, "web_users", "firebase_uid", "TEXT")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_web_users_firebase_uid ON web_users(firebase_uid) WHERE firebase_uid IS NOT NULL")
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_web_users_telegram_user ON web_users(telegram_user_id) WHERE telegram_user_id IS NOT NULL")
         db.execute("CREATE TABLE IF NOT EXISTS web_link_codes (code_hash TEXT PRIMARY KEY, web_user_id BIGINT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_web_link_codes_expiry ON web_link_codes(expires_at)")
@@ -414,6 +417,8 @@ def init_db():
         db.execute("CREATE TABLE IF NOT EXISTS web_favorites (web_user_id BIGINT NOT NULL, match_id BIGINT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(web_user_id, match_id))")
         db.execute("CREATE INDEX IF NOT EXISTS idx_web_favorites_user_created ON web_favorites(web_user_id, created_at)")
         db.execute("CREATE TABLE IF NOT EXISTS web_orders (external_ref TEXT PRIMARY KEY, web_user_id BIGINT NOT NULL, email TEXT NOT NULL, plan TEXT NOT NULL, amount INTEGER NOT NULL, days INTEGER NOT NULL, phone TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING', payhero_reference TEXT, checkout_id TEXT, mpesa_receipt TEXT, created_at TEXT NOT NULL, paid_at TEXT)")
+        db.execute("CREATE TABLE IF NOT EXISTS web_crypto_orders (external_ref TEXT PRIMARY KEY, web_user_id BIGINT NOT NULL, email TEXT NOT NULL, plan TEXT NOT NULL, amount_kes INTEGER NOT NULL, days INTEGER NOT NULL, ticker TEXT NOT NULL, coin_name TEXT NOT NULL, network TEXT NOT NULL DEFAULT '', wallet_address TEXT NOT NULL, amount_coin TEXT NOT NULL, transaction_hash TEXT, proof_path TEXT, status TEXT NOT NULL DEFAULT 'PENDING', internal_note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, submitted_at TEXT, reviewed_at TEXT)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_web_crypto_user_created ON web_crypto_orders(web_user_id, created_at)")
         db.execute(f"CREATE TABLE IF NOT EXISTS marketplace_products (id {pk}, category TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', price_kes INTEGER NOT NULL DEFAULT 0, price_usd DOUBLE PRECISION NOT NULL DEFAULT 0, delivery_mode TEXT NOT NULL DEFAULT 'MANUAL', delivery_payload TEXT NOT NULL DEFAULT '', is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL)")
         db.execute(f"CREATE TABLE IF NOT EXISTS marketplace_orders (id {pk}, order_ref TEXT NOT NULL UNIQUE, user_id BIGINT NOT NULL, product_id INTEGER NOT NULL, product_name TEXT NOT NULL, amount_kes INTEGER NOT NULL DEFAULT 0, amount_usd DOUBLE PRECISION NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'KES', provider TEXT NOT NULL DEFAULT 'manual', status TEXT NOT NULL DEFAULT 'AWAITING_PAYMENT', proof_file_id TEXT, proof_type TEXT NOT NULL DEFAULT 'photo', delivery_mode TEXT NOT NULL DEFAULT 'MANUAL', delivery_text TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, paid_at TEXT, delivered_at TEXT)")
         db.execute(f"CREATE TABLE IF NOT EXISTS audit_logs (id {pk}, actor_id BIGINT NOT NULL, action TEXT NOT NULL, details TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)")
@@ -2911,6 +2916,11 @@ async def process_web_payhero_callback(payload):
             linked_telegram_id = int(linked["telegram_user_id"]) if linked and linked["telegram_user_id"] else None
             if linked_telegram_id:
                 db.execute("INSERT INTO subscriptions(user_id,plan,expires_at,status,is_lifetime,reminded,manual_grant,grace_until) VALUES(?,?,?,'ACTIVE',?,0,0,NULL) ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan,expires_at=excluded.expires_at,status='ACTIVE',is_lifetime=excluded.is_lifetime,reminded=0,manual_grant=0,grace_until=NULL", (linked_telegram_id, order["plan"], expiry, lifetime))
+    if changed:
+        try:
+            await _pte_whatsapp_send(f"PRIME TIPS EMPIRE — M-PESA PAYMENT CONFIRMED\nCustomer: {order['email']}\nPackage: {order['plan']}\nAmount: KES {order['amount']}\nReceipt: {receipt or 'N/A'}\nReference: {order['external_ref']}")
+        except Exception:
+            log.exception("Could not send website PayHero WhatsApp notification")
     if changed and linked_telegram_id:
         try:
             vip_chat = get_setting("vip_channel_id", VIP_CHANNEL_ID)
@@ -7162,7 +7172,62 @@ def _web_make_session(user_id):
     return body + "." + sig
 
 
+def _firebase_bearer_user(request):
+    """Verify a Firebase ID token using Google's public signing certificates.
+
+    This deliberately avoids Firebase Admin service-account credentials. Google
+    validates the signature, issuer, audience and expiry; token revocation is not
+    checked because that requires the Firebase Admin service.
+    """
+    header = request.headers.get("Authorization", "")
+    if not header.lower().startswith("bearer "):
+        return None
+    token = header.split(" ", 1)[1].strip()
+    if not token:
+        return None
+    try:
+        from google.auth.transport.requests import Request as GoogleAuthRequest
+        from google.oauth2 import id_token as google_id_token
+        claims = google_id_token.verify_firebase_token(
+            token,
+            GoogleAuthRequest(),
+            audience=FIREBASE_PROJECT_ID,
+        )
+        firebase_uid = str(claims.get("sub") or claims.get("user_id") or claims.get("uid") or "").strip()
+        email = str(claims.get("email") or "").strip().lower()
+        if not firebase_uid or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+            raise HTTPException(401, "Your Firebase account must have a valid email address.")
+        with connect_db() as db:
+            user = db.execute("SELECT id,email,firebase_uid FROM web_users WHERE firebase_uid=?", (firebase_uid,)).fetchone()
+            if user:
+                if user["email"].lower() != email:
+                    raise HTTPException(409, "Your Firebase email changed. Contact support to safely update your account.")
+                return user
+            existing = db.execute("SELECT id,email,firebase_uid FROM web_users WHERE email=?", (email,)).fetchone()
+            if existing:
+                if not claims.get("email_verified") or existing["firebase_uid"]:
+                    raise HTTPException(409, "This email is already linked to another account. Contact support.")
+                db.execute("UPDATE web_users SET firebase_uid=? WHERE id=?", (firebase_uid, existing["id"]))
+                return db.execute("SELECT id,email,firebase_uid FROM web_users WHERE id=?", (existing["id"],)).fetchone()
+            random_password = secrets.token_urlsafe(48)
+            password_hash = _web_hash_password(random_password)
+            uid = insert_returning_id(
+                db,
+                "INSERT INTO web_users(email,password_hash,created_at,firebase_uid) VALUES(?,?,?,?)",
+                (email, password_hash, utcnow().isoformat(), firebase_uid),
+            )
+            return db.execute("SELECT id,email,firebase_uid FROM web_users WHERE id=?", (uid,)).fetchone()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.warning("Firebase ID token verification failed: %s", exc)
+        raise HTTPException(401, "Your Firebase sign-in token is invalid or expired. Please sign in again.")
+
+
 def _web_user(request):
+    # Firebase bearer authentication is preferred for the main single-page website.
+    if request.headers.get("Authorization", "").lower().startswith("bearer "):
+        return _firebase_bearer_user(request)
     token = request.cookies.get(WEB_SESSION_COOKIE, "")
     key = _web_key()
     try:
@@ -7172,7 +7237,7 @@ def _web_user(request):
         if not key or not uid.isdigit() or not issued.isdigit() or int(time.time())-int(issued) > WEB_SESSION_TTL or int(time.time()) < int(issued) or not secrets.compare_digest(sig, expected):
             return None
         with connect_db() as db:
-            return db.execute("SELECT id,email FROM web_users WHERE id=?", (int(uid),)).fetchone()
+            return db.execute("SELECT id,email,firebase_uid FROM web_users WHERE id=?", (int(uid),)).fetchone()
     except Exception:
         return None
 
@@ -7358,7 +7423,7 @@ async def web_checkout(request: Request):
     if not user: raise HTTPException(401, "Sign in before subscribing.")
     data = await request.json(); plan_name = str(data.get("plan", "")); phone = re.sub(r"[\s+()-]", "", str(data.get("phone", "")))
     if phone.startswith("0") and len(phone)==10: phone="254"+phone[1:]
-    if not re.fullmatch(r"2547\d{8}", phone): raise HTTPException(400, "Enter a valid Kenyan M-Pesa number, e.g. 07XXXXXXXX.")
+    if not re.fullmatch(r"254[17]\d{8}", phone): raise HTTPException(400, "Enter a valid Kenyan M-Pesa number, e.g. 07XXXXXXXX.")
     with connect_db() as db: plan = db.execute("SELECT name,title,price,days,is_lifetime FROM plans WHERE name=?", (plan_name,)).fetchone()
     if not plan or int(plan["price"]) < 1: raise HTTPException(400, "That VIP package is unavailable.")
     channel = get_setting("payhero_channel_id", PAYHERO_CHANNEL_ID)
@@ -7386,6 +7451,88 @@ async def web_order_status(request: Request):
     with connect_db() as db: order=db.execute("SELECT status FROM web_orders WHERE external_ref=? AND web_user_id=?",(ref,user["id"])).fetchone()
     if not order: raise HTTPException(404,"Order not found.")
     return {"status":order["status"]}
+
+
+# Firebase website compatibility routes. These expose the existing web_orders
+# and web_entitlements tables; they do not create a second payment database.
+@app.post("/api/checkout")
+async def firebase_website_checkout(request: Request):
+    return await web_checkout(request)
+
+
+@app.get("/api/order-status/{reference}")
+async def firebase_website_order_status(reference: str, request: Request):
+    user = _web_user(request)
+    if not user:
+        raise HTTPException(401, "Please sign in before checking payment status.")
+    with connect_db() as db:
+        order = db.execute(
+            "SELECT status FROM web_orders WHERE external_ref=? AND web_user_id=?",
+            (reference, user["id"]),
+        ).fetchone()
+    if not order:
+        raise HTTPException(404, "Payment reference not found.")
+    return {"status": order["status"], "reference": reference}
+
+
+@app.get("/api/me/vip")
+async def firebase_website_vip_summary(request: Request):
+    user = _web_user(request)
+    if not user:
+        raise HTTPException(401, "Please sign in.")
+    with connect_db() as db:
+        entitlement = db.execute(
+            "SELECT plan,expires_at,is_lifetime,updated_at FROM web_entitlements WHERE web_user_id=?",
+            (user["id"],),
+        ).fetchone()
+        orders = db.execute(
+            "SELECT external_ref,plan,amount,status,mpesa_receipt,created_at,paid_at,phone "
+            "FROM web_orders WHERE web_user_id=? ORDER BY created_at DESC LIMIT 100",
+            (user["id"],),
+        ).fetchall()
+        crypto_orders = db.execute(
+            "SELECT external_ref,plan,amount_kes,ticker,coin_name,amount_coin,transaction_hash,status,created_at,submitted_at FROM web_crypto_orders WHERE web_user_id=? ORDER BY created_at DESC LIMIT 100",
+            (user["id"],),
+        ).fetchall()
+    now = utcnow()
+    active = bool(entitlement and (entitlement["is_lifetime"] or parse_utc(entitlement["expires_at"]) > now))
+    payments = []
+    for order in orders:
+        payments.append({
+            "reference": order["external_ref"],
+            "transactionReference": order["mpesa_receipt"] or order["external_ref"],
+            "transactionHash": "",
+            "plan": order["plan"],
+            "amountKsh": order["amount"],
+            "amountCrypto": "",
+            "currency": "KES",
+            "paymentMethod": "PAYHERO",
+            "status": "PAID" if order["status"] == "PAID" else order["status"],
+            "createdAt": order["created_at"],
+        })
+    for order in crypto_orders:
+        payments.append({
+            "reference": order["external_ref"],
+            "transactionReference": order["transaction_hash"] or order["external_ref"],
+            "transactionHash": order["transaction_hash"] or "",
+            "plan": order["plan"],
+            "amountKsh": order["amount_kes"],
+            "amountCrypto": order["amount_coin"],
+            "currency": order["coin_name"],
+            "paymentMethod": "CRYPTO",
+            "status": order["status"],
+            "createdAt": order["submitted_at"] or order["created_at"],
+        })
+    payments.sort(key=lambda item: item.get("createdAt") or "", reverse=True)
+    return {
+        "active": active,
+        "status": "ACTIVE VIP" if active else "FREE",
+        "package": entitlement["plan"] if entitlement else None,
+        "expiryDate": entitlement["expires_at"] if entitlement else None,
+        "startDate": entitlement["updated_at"] if entitlement else None,
+        "remainingSeconds": max(0, int((parse_utc(entitlement["expires_at"]) - now).total_seconds())) if entitlement and not entitlement["is_lifetime"] else None,
+        "payments": payments,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -7936,6 +8083,345 @@ if CRYPTAPI_VERIFY_FILE_NAME and CRYPTAPI_VERIFY_FILE_CONTENT:
         @app.api_route(ep, methods=["GET", "HEAD"])
         async def cryptapi_domain_verify_file():
             return PlainTextResponse(CRYPTAPI_VERIFY_FILE_CONTENT, status_code=200)
+
+
+# ---------------------------------------------------------------------------
+# PRIME TIPS EMPIRE WEBSITE PAYMENTS — additive Firebase-authenticated API.
+# This block is isolated from Telegram reactions and existing bot handlers.
+# ---------------------------------------------------------------------------
+
+PTE_ADMIN_EMAILS = {x.strip().lower() for x in env_str("ADMIN_FIREBASE_EMAILS", "samtazan@gmail.com").split(",") if x.strip()}
+PTE_WA_GRAPH_VERSION = env_str("WHATSAPP_GRAPH_VERSION", "v22.0")
+
+
+def _pte_verified_firebase_claims(request: Request):
+    header = request.headers.get("Authorization", "")
+    if not header.lower().startswith("bearer "):
+        raise HTTPException(401, "Please sign in.")
+    token = header.split(" ", 1)[1].strip()
+    try:
+        from google.auth.transport.requests import Request as GoogleAuthRequest
+        from google.oauth2 import id_token as google_id_token
+        claims = google_id_token.verify_firebase_token(token, GoogleAuthRequest(), audience=FIREBASE_PROJECT_ID)
+        if not claims.get("email_verified"):
+            raise HTTPException(403, "Verify your email address before using this feature.")
+        return claims
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.warning("Firebase token validation failed: %s", exc)
+        raise HTTPException(401, "Your sign-in has expired. Please sign in again.")
+
+
+def _pte_require_admin(request: Request):
+    claims = _pte_verified_firebase_claims(request)
+    email = str(claims.get("email") or "").strip().lower()
+    if not email or email not in PTE_ADMIN_EMAILS:
+        raise HTTPException(403, "Administrator access is restricted.")
+    user = _firebase_bearer_user(request)
+    if not user:
+        raise HTTPException(401, "Please sign in again.")
+    return user, email
+
+
+def _pte_admin_setting(key, default=""):
+    return get_setting("pte_" + key, default)
+
+
+def _pte_set_admin_setting(key, value):
+    set_setting("pte_" + key, value if isinstance(value, str) else json.dumps(value, separators=(",", ":")))
+
+
+def _pte_crypto_name(ticker):
+    coins, _ = _cryptapi_catalog_cache.get("coins", {}), _cryptapi_catalog_cache.get("networks", {})
+    return (coins.get(ticker) or {}).get("name") or ticker.upper()
+
+
+async def _pte_whatsapp_send(text_message):
+    token = env_str("WHATSAPP_ACCESS_TOKEN")
+    phone_id = env_str("WHATSAPP_PHONE_NUMBER_ID")
+    recipient = _pte_admin_setting("whatsapp_recipient", env_str("WHATSAPP_ADMIN_NUMBER"))
+    enabled = _pte_admin_setting("whatsapp_enabled", "0") == "1"
+    if not enabled:
+        return {"status": "disabled"}
+    if not token or not phone_id or not recipient:
+        return {"status": "not_configured"}
+    recipient = re.sub(r"\D", "", recipient)
+    if recipient.startswith("0"):
+        recipient = "254" + recipient[1:]
+    if recipient.startswith("+"):
+        recipient = recipient[1:]
+    template_name = env_str("WHATSAPP_TEMPLATE_NAME")
+    if template_name:
+        payload = {"messaging_product": "whatsapp", "to": recipient, "type": "template", "template": {"name": template_name, "language": {"code": env_str("WHATSAPP_TEMPLATE_LANGUAGE", "en_US")}, "components": [{"type": "body", "parameters": [{"type": "text", "text": str(text_message)[:900]}]}]}}
+    else:
+        payload = {"messaging_product": "whatsapp", "to": recipient, "type": "text", "text": {"preview_url": False, "body": str(text_message)[:3500]}}
+    try:
+        response = await (await get_http()).post(
+            f"https://graph.facebook.com/{PTE_WA_GRAPH_VERSION}/{phone_id}/messages",
+            headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+            json=payload, timeout=18,
+        )
+        data = response.json() if "json" in response.headers.get("content-type", "") else {}
+        if response.status_code >= 300:
+            log.warning("WhatsApp Cloud API rejected notification: %s", str(data)[:500])
+            return {"status": "failed", "detail": str(data)[:300]}
+        return {"status": "sent", "message_id": ((data.get("messages") or [{}])[0]).get("id")}
+    except Exception as exc:
+        log.exception("WhatsApp notification failed")
+        return {"status": "failed", "detail": str(exc)[:300]}
+
+
+def _pte_activate_web_vip(db, order, note=""):
+    now = utcnow()
+    current = db.execute("SELECT * FROM web_entitlements WHERE web_user_id=?", (order["web_user_id"],)).fetchone()
+    already_lifetime = bool(current and current["is_lifetime"])
+    base = parse_utc(current["expires_at"]) if current and parse_utc(current["expires_at"]) > now else now
+    lifetime = 1 if int(order["days"]) >= 36500 or already_lifetime else 0
+    expiry = "9999-12-31T23:59:59+00:00" if lifetime else (base + timedelta(days=int(order["days"]))).isoformat()
+    db.execute("INSERT INTO web_entitlements(web_user_id,plan,expires_at,is_lifetime,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(web_user_id) DO UPDATE SET plan=excluded.plan,expires_at=excluded.expires_at,is_lifetime=excluded.is_lifetime,updated_at=excluded.updated_at", (order["web_user_id"], order["plan"], expiry, lifetime, now.isoformat()))
+    linked = db.execute("SELECT telegram_user_id FROM web_users WHERE id=?", (order["web_user_id"],)).fetchone()
+    if linked and linked["telegram_user_id"]:
+        db.execute("INSERT INTO subscriptions(user_id,plan,expires_at,status,is_lifetime,reminded,manual_grant,grace_until) VALUES(?,?,?,'ACTIVE',?,0,1,NULL) ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan,expires_at=excluded.expires_at,status='ACTIVE',is_lifetime=excluded.is_lifetime,reminded=0,manual_grant=1,grace_until=NULL", (linked["telegram_user_id"], order["plan"], expiry, lifetime))
+    return expiry
+
+
+@app.post("/api/crypto/intent")
+async def pte_crypto_intent(request: Request):
+    user = _web_user(request)
+    if not user:
+        raise HTTPException(401, "Sign in before starting a payment.")
+    body = await request.json()
+    plan_name = str(body.get("plan") or "").strip()
+    ticker = str(body.get("currency_id") or "").strip().lower()
+    with connect_db() as db:
+        plan = db.execute("SELECT name,title,price,days,is_lifetime FROM plans WHERE name=?", (plan_name,)).fetchone()
+    if not plan or int(plan["price"]) < 1:
+        raise HTTPException(400, "That VIP package is unavailable.")
+    wallet = get_wallet_for_ticker(ticker)
+    if not wallet:
+        raise HTTPException(400, "This cryptocurrency network is not enabled by the administrator.")
+    amount_usd = country_amount_to_usd(float(plan["price"]), "KES")
+    if not amount_usd or amount_usd <= 0:
+        await refresh_exchange_rates(force=True)
+        amount_usd = country_amount_to_usd(float(plan["price"]), "KES")
+    if not amount_usd or amount_usd <= 0:
+        raise HTTPException(503, "Currency conversion is temporarily unavailable. Please try again later.")
+    client = await get_http()
+    try:
+        convert = (await client.get(f"{CRYPTAPI_URL}/{ticker}/convert/", params={"value": f"{amount_usd:.2f}", "from": "USD"}, timeout=15)).json()
+        if convert.get("status") == "error" or not convert.get("value_coin"):
+            raise RuntimeError(convert.get("error") or "Conversion failed")
+        coin_amount = float(convert["value_coin"])
+        nonce = secrets.token_hex(12)
+        ref = "PTEWEBCR" + secrets.token_hex(6).upper()
+        callback = f"{get_cryptapi_callback_base()}/cryptapi/web-callback?{urlencode({'order_ref': ref, 'nonce': nonce})}"
+        confirmations = int(get_setting("cryptapi_confirmations", "1") or "1")
+        created = (await client.get(f"{CRYPTAPI_URL}/{ticker}/create/", params={"callback": callback, "address": wallet, "pending": "1", "confirmations": str(confirmations), "post": "1"}, timeout=18)).json()
+        if created.get("status") == "error" or not created.get("address_in"):
+            raise RuntimeError(created.get("error") or "Could not create a deposit address")
+    except Exception as exc:
+        log.exception("Website crypto intent creation failed")
+        raise HTTPException(502, "Could not create a cryptocurrency payment. Please try again.")
+    coin_name = _pte_crypto_name(ticker)
+    days = 36500 if plan["is_lifetime"] else int(plan["days"])
+    with connect_db() as db:
+        db.execute("INSERT INTO web_crypto_orders(external_ref,web_user_id,email,plan,amount_kes,days,ticker,coin_name,wallet_address,amount_coin,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,'PENDING',?)", (ref, user["id"], user["email"], plan_name, int(plan["price"]), days, ticker, coin_name, created["address_in"], f"{coin_amount:.12f}".rstrip("0").rstrip("."), utcnow().isoformat()))
+        db.execute("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", ("pte_crypto_nonce_" + ref, nonce))
+    qr_data = ""
+    try:
+        qr_response = (await client.get(f"{CRYPTAPI_URL}/{ticker}/qrcode/", params={"address": created["address_in"], "value": f"{coin_amount:.12f}", "size": "512"}, timeout=15)).json()
+        if qr_response.get("qr_code"):
+            qr_data = "data:image/png;base64," + str(qr_response["qr_code"])
+    except Exception:
+        pass
+    return {"reference": ref, "address": created["address_in"], "walletAddress": created["address_in"], "amount": f"{coin_amount:.12f}".rstrip("0").rstrip("."), "amountCrypto": f"{coin_amount:.12f}".rstrip("0").rstrip("."), "currency": coin_name, "network": ticker.upper(), "amountKsh": int(plan["price"]), "plan": plan["title"] or plan_name, "qrSvg": qr_data, "proofPath": f"crypto-proofs/{user['firebase_uid']}/{ref}.jpg", "minConfirmations": int(get_setting("cryptapi_confirmations", "1") or "1"), "instructions": "Send the exact amount to this address, then submit your transaction hash and screenshot for administrator review."}
+
+
+@app.get("/api/crypto/intent/{reference}")
+async def pte_crypto_intent_status(reference: str, request: Request):
+    user = _web_user(request)
+    if not user: raise HTTPException(401, "Please sign in.")
+    with connect_db() as db:
+        row = db.execute("SELECT * FROM web_crypto_orders WHERE external_ref=? AND web_user_id=?", (reference, user["id"])).fetchone()
+    if not row: raise HTTPException(404, "Crypto payment not found.")
+    return {"reference": row["external_ref"], "address": row["wallet_address"], "walletAddress": row["wallet_address"], "amount": row["amount_coin"], "amountCrypto": row["amount_coin"], "currency": row["coin_name"], "network": row["ticker"].upper(), "amountKsh": row["amount_kes"], "plan": row["plan"], "status": row["status"], "proofPath": f"crypto-proofs/{user['firebase_uid']}/{reference}.jpg", "instructions": "Submit your transaction hash and payment screenshot after sending."}
+
+
+@app.post("/api/crypto/submit")
+async def pte_crypto_submit(request: Request):
+    user = _web_user(request)
+    if not user: raise HTTPException(401, "Please sign in.")
+    body = await request.json()
+    ref = str(body.get("reference") or body.get("order_reference") or "").strip()
+    txhash = str(body.get("transaction_hash") or "").strip()
+    proof = str(body.get("proof_path") or "").strip()
+    if not ref or not txhash or not proof or len(txhash) > 220 or len(proof) > 600:
+        raise HTTPException(400, "Payment reference, transaction hash and screenshot are required.")
+    if not proof.startswith(f"crypto-proofs/{user['firebase_uid']}/"):
+        raise HTTPException(400, "Invalid payment screenshot path.")
+    with connect_db() as db:
+        order = db.execute("SELECT * FROM web_crypto_orders WHERE external_ref=? AND web_user_id=?", (ref, user["id"])).fetchone()
+        if not order: raise HTTPException(404, "Crypto payment not found.")
+        if order["status"] in ("PAID", "APPROVED"): return {"ok": True, "status": order["status"]}
+        db.execute("UPDATE web_crypto_orders SET transaction_hash=?,proof_path=?,status='PENDING_VERIFY',submitted_at=? WHERE external_ref=?", (txhash, proof, utcnow().isoformat(), ref))
+    await _pte_whatsapp_send(f"PRIME TIPS EMPIRE — CRYPTO PAYMENT REVIEW\nCustomer: {user['email']}\nPackage: {order['plan']}\nAmount: KES {order['amount_kes']}\nCoin: {order['amount_coin']} {order['coin_name']} ({order['ticker']})\nReference: {ref}\nTransaction: {txhash}\nPlease review in the admin dashboard.")
+    return {"ok": True, "status": "PENDING_VERIFY"}
+
+
+@app.get("/api/admin/vip/settings")
+async def pte_admin_vip_settings(request: Request):
+    _pte_require_admin(request)
+    events = json.loads(_pte_admin_setting("whatsapp_events", "{}") or "{}")
+    return {"whatsapp": {"recipientNumber": _pte_admin_setting("whatsapp_recipient", env_str("WHATSAPP_ADMIN_NUMBER")), "enabled": _pte_admin_setting("whatsapp_enabled", "0") == "1", "events": events}, "cryptoConfigured": bool(get_cryptapi_wallets_map()), "whatsappConfigured": bool(env_str("WHATSAPP_ACCESS_TOKEN") and env_str("WHATSAPP_PHONE_NUMBER_ID"))}
+
+
+@app.get("/api/admin/payments")
+async def pte_admin_payments(request: Request, search: str = "", status: str = ""):
+    _pte_require_admin(request)
+    search = search.strip().lower()[:120]
+    rows = []
+    with connect_db() as db:
+        crypto = db.execute("SELECT * FROM web_crypto_orders ORDER BY created_at DESC LIMIT 300").fetchall()
+        mpesa = db.execute("SELECT * FROM web_orders ORDER BY created_at DESC LIMIT 300").fetchall()
+        for row in crypto:
+            item = {"reference": row["external_ref"], "email": row["email"], "plan": row["plan"], "amountKsh": row["amount_kes"], "paymentMethod": "CRYPTO", "network": row["ticker"].upper(), "walletAddress": row["wallet_address"], "transactionHash": row["transaction_hash"] or "", "transactionReference": row["transaction_hash"] or row["external_ref"], "cryptoProofPath": row["proof_path"] or "", "status": row["status"], "createdAt": row["created_at"], "cryptoSubmittedAt": row["submitted_at"], "internalNote": row["internal_note"], "minConfirmations": int(get_setting("cryptapi_confirmations", "1") or "1")}
+            if (not status or item["status"] == status) and (not search or search in json.dumps(item).lower()): rows.append(item)
+        for row in mpesa:
+            item = {"reference": row["external_ref"], "email": row["email"], "plan": row["plan"], "amountKsh": row["amount"], "paymentMethod": "PAYHERO", "transactionReference": row["mpesa_receipt"] or row["external_ref"], "status": row["status"], "createdAt": row["created_at"], "cryptoProofPath": "", "internalNote": ""}
+            if (not status or item["status"] == status) and (not search or search in json.dumps(item).lower()): rows.append(item)
+    rows.sort(key=lambda x: x.get("createdAt") or "", reverse=True)
+    return rows[:300]
+
+
+@app.get("/api/admin/vip/subscribers")
+async def pte_admin_subscribers(request: Request):
+    _pte_require_admin(request)
+    with connect_db() as db:
+        rows = db.execute("SELECT e.web_user_id,e.plan,e.expires_at,e.is_lifetime,e.updated_at,u.email,u.firebase_uid FROM web_entitlements e JOIN web_users u ON u.id=e.web_user_id ORDER BY e.updated_at DESC LIMIT 500").fetchall()
+    now = utcnow()
+    return [{"uid": str(r["web_user_id"]), "email": r["email"], "package": r["plan"], "startDate": r["updated_at"], "expiryDate": r["expires_at"], "status": "ACTIVE" if r["is_lifetime"] or parse_utc(r["expires_at"]) > now else "EXPIRED"} for r in rows]
+
+
+@app.get("/api/admin/vip/analytics")
+async def pte_admin_vip_analytics(request: Request):
+    _pte_require_admin(request)
+    with connect_db() as db:
+        users = db.execute("SELECT COUNT(*) AS n FROM web_users").fetchone()["n"]
+        paid = db.execute("SELECT COUNT(*) AS n,COALESCE(SUM(amount),0) AS total FROM web_orders WHERE status='PAID'").fetchone()
+        crypto = db.execute("SELECT COUNT(*) AS n,COALESCE(SUM(amount_kes),0) AS total FROM web_crypto_orders WHERE status IN ('PAID','APPROVED')").fetchone()
+        active = db.execute("SELECT COUNT(*) AS n FROM web_entitlements WHERE is_lifetime=1 OR expires_at> ?", (utcnow().isoformat(),)).fetchone()["n"]
+    return {"customers": int(users), "activeSubscribers": int(active), "paidOrders": int(paid["n"])+int(crypto["n"]), "revenueKsh": int(paid["total"])+int(crypto["total"]), "totalRevenueKsh": int(paid["total"])+int(crypto["total"]), "payheroRevenueKsh": int(paid["total"]), "cryptoRevenueKsh": int(crypto["total"])}
+
+
+@app.get("/api/admin/payments/{reference}/proof")
+async def pte_admin_payment_proof(reference: str, request: Request):
+    _pte_require_admin(request)
+    with connect_db() as db:
+        row = db.execute("SELECT proof_path FROM web_crypto_orders WHERE external_ref=?", (reference,)).fetchone()
+    if not row or not row["proof_path"]: raise HTTPException(404, "Payment screenshot not found.")
+    # The browser obtains a short-lived Firebase Storage download URL using its
+    # authenticated Firebase SDK; no public URL or storage credential is exposed.
+    return {"proof_path": row["proof_path"]}
+
+
+@app.post("/api/admin/payments/{reference}/decision")
+async def pte_admin_payment_decision(reference: str, request: Request):
+    admin, admin_email = _pte_require_admin(request)
+    body = await request.json(); action = str(body.get("action") or "").lower(); note = str(body.get("note") or "")[:1000]
+    if action not in ("approve", "reject", "request_screenshot", "pending"):
+        raise HTTPException(400, "Unsupported payment decision.")
+    with connect_db() as db:
+        order = db.execute("SELECT * FROM web_crypto_orders WHERE external_ref=?", (reference,)).fetchone()
+        if not order: raise HTTPException(404, "Crypto payment not found.")
+        if action == "approve":
+            if not order["transaction_hash"] or not order["proof_path"]: raise HTTPException(400, "A transaction hash and screenshot are required before approval.")
+            _pte_activate_web_vip(db, order)
+            db.execute("UPDATE web_crypto_orders SET status='APPROVED',internal_note=?,reviewed_at=? WHERE external_ref=?", (note, utcnow().isoformat(), reference))
+        else:
+            new_status = {"reject": "REJECTED", "request_screenshot": "PENDING_PROOF", "pending": "PENDING_VERIFY"}[action]
+            db.execute("UPDATE web_crypto_orders SET status=?,internal_note=?,reviewed_at=? WHERE external_ref=?", (new_status, note, utcnow().isoformat(), reference))
+    log.info("Website crypto payment %s reviewed by %s: %s", reference, admin_email, action)
+    return {"ok": True, "status": "APPROVED" if action == "approve" else new_status}
+
+
+@app.post("/api/admin/vip/subscribers/{uid}/access")
+async def pte_admin_set_vip_access(uid: str, request: Request):
+    _pte_require_admin(request)
+    body = await request.json()
+    try: days = int(body.get("days", 0))
+    except Exception: days = 0
+    if days < 1 or days > 36500: raise HTTPException(400, "Enter a valid VIP duration.")
+    with connect_db() as db:
+        user = db.execute("SELECT id,email FROM web_users WHERE id=?", (int(uid),)).fetchone()
+        if not user: raise HTTPException(404, "Customer not found.")
+        order = {"web_user_id": user["id"], "plan": "ADMIN_GRANT", "days": days}
+        expiry = _pte_activate_web_vip(db, order)
+    return {"ok": True, "expiryDate": expiry}
+
+
+@app.post("/api/admin/vip/whatsapp")
+async def pte_admin_save_whatsapp(request: Request):
+    _pte_require_admin(request)
+    body = await request.json(); number = re.sub(r"[^0-9+]", "", str(body.get("recipient_number") or ""))
+    if number.startswith("0"): number = "+254" + number[1:]
+    if number and not re.fullmatch(r"\+?[1-9]\d{7,14}", number): raise HTTPException(400, "Enter a valid international WhatsApp number.")
+    _pte_set_admin_setting("whatsapp_recipient", number)
+    _pte_set_admin_setting("whatsapp_enabled", "1" if body.get("enabled") else "0")
+    _pte_set_admin_setting("whatsapp_events", body.get("events") if isinstance(body.get("events"), dict) else {})
+    return {"ok": True, "configured": bool(env_str("WHATSAPP_ACCESS_TOKEN") and env_str("WHATSAPP_PHONE_NUMBER_ID"))}
+
+
+@app.post("/api/admin/vip/whatsapp/test")
+async def pte_admin_test_whatsapp(request: Request):
+    _pte_require_admin(request)
+    result = await _pte_whatsapp_send("PRIME TIPS EMPIRE: WhatsApp notification test. Your private admin alerts are connected.")
+    if result.get("status") != "sent":
+        raise HTTPException(503, "WhatsApp is not ready. Configure WhatsApp Cloud API credentials and enable notifications.")
+    return result
+
+
+@app.api_route("/cryptapi/web-callback", methods=["GET", "POST"])
+async def pte_crypto_web_callback(request: Request):
+    params = dict(request.query_params)
+    nonce = str(params.get("nonce") or "")
+    reference = str(params.get("order_ref") or "")
+    with connect_db() as db:
+        order = db.execute("SELECT * FROM web_crypto_orders WHERE external_ref=?", (reference,)).fetchone()
+        saved = db.execute("SELECT value FROM app_settings WHERE key=?", ("pte_crypto_nonce_" + reference,)).fetchone()
+    if not order or not saved or not nonce or not secrets.compare_digest(nonce, saved["value"]):
+        return PlainTextResponse("unauthorized", status_code=403)
+    # Never grant VIP based only on a client-provided hash or screenshot. The
+    # CryptAPI provider callback is acknowledged, while admin review remains
+    # the final activation gate for website crypto orders.
+    return PlainTextResponse("*ok*")
+
+
+@app.post("/api/admin/vip/packages")
+async def pte_admin_save_packages(request: Request):
+    _pte_require_admin(request)
+    body = await request.json()
+    packages = body.get("packages") if isinstance(body, dict) else None
+    currencies = body.get("cryptoCurrencies") if isinstance(body, dict) else None
+    if not isinstance(packages, list) or not packages:
+        raise HTTPException(400, "At least one VIP package is required.")
+    with connect_db() as db:
+        for item in packages[:30]:
+            name = str(item.get("name") or "").strip()[:80]
+            title = name[:100]
+            try: price, days = int(item.get("price", 0)), int(item.get("days", 0))
+            except Exception: continue
+            if not name or price < 1 or days < 1: continue
+            benefits = item.get("benefits", [])
+            if not isinstance(benefits, list): benefits = []
+            db.execute("INSERT INTO plans(name,title,price,days,benefits,is_lifetime) VALUES(?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET title=excluded.title,price=excluded.price,days=excluded.days,benefits=excluded.benefits,is_lifetime=excluded.is_lifetime", (name,title,price,days,", ".join(str(x)[:100] for x in benefits[:20]),1 if days >= 36500 else 0))
+    if isinstance(currencies, list):
+        for item in currencies[:40]:
+            ticker = re.sub(r"[^a-z0-9]", "", str(item.get("id") or "").lower())
+            address = str(item.get("walletAddress") or "").strip()
+            if ticker:
+                save_cryptapi_wallet(ticker, address if item.get("enabled") else "")
+    return {"ok": True}
 
 
 if __name__ == "__main__":

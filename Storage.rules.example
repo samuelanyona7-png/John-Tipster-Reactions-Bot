@@ -1,0 +1,18 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /crypto-proofs/{firebaseUid}/{fileName} {
+      // A customer can upload only into their own UID folder, and only images <= 5 MB.
+      allow write: if request.auth != null
+        && request.auth.uid == firebaseUid
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)');
+
+      // The owner and the explicitly approved website admin can read the proof.
+      allow read: if request.auth != null
+        && (request.auth.uid == firebaseUid
+          || (request.auth.token.email == 'samtazan@gmail.com'
+            && request.auth.token.email_verified == true));
+    }
+  }
+}

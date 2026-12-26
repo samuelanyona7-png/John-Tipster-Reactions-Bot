@@ -1,0 +1,32 @@
+PRIME TIPS EMPIRE — Render environment variables
+
+REQUIRED / VERIFY THESE EXIST
+FIREBASE_PROJECT_ID=time-711de
+ADMIN_FIREBASE_EMAILS=samtazan@gmail.com
+CORS_ORIGINS=https://primetips.site,https://www.primetips.site
+CRYPTAPI_CALLBACK_BASE_URL=https://john-tipster-reactions-bot.onrender.com
+PUBLIC_URL=https://john-tipster-reactions-bot.onrender.com
+
+KEEP YOUR EXISTING BOT AND PAYMENT VARIABLES. Do not delete or replace existing values:
+TELEGRAM_BOT_TOKEN
+ADMIN_USER_ID
+WEBHOOK_SECRET
+DATABASE_URL (use the same persistent database already used by the bot)
+PAYHERO_AUTH_TOKEN or PAYHERO_API_USERNAME + PAYHERO_API_PASSWORD
+PAYHERO_CHANNEL_ID
+PAYHERO_CREDENTIAL_ID (only if your PayHero setup uses it)
+PAYHERO_CALLBACK_URL=https://john-tipster-reactions-bot.onrender.com/payhero/callback
+CRYPTAPI_WALLETS_JSON (optional if you configure wallets from the website admin settings)
+CRYPTAPI_CONFIRMATIONS
+
+WHATSAPP CLOUD API — add these only after creating/configuring your Meta WhatsApp Cloud API app:
+WHATSAPP_ACCESS_TOKEN=<Meta permanent/system-user access token>
+WHATSAPP_PHONE_NUMBER_ID=<WhatsApp Cloud API phone-number ID>
+WHATSAPP_ADMIN_NUMBER=2547XXXXXXXX
+WHATSAPP_GRAPH_VERSION=v22.0
+WHATSAPP_TEMPLATE_NAME=<approved template with one body variable; recommended>
+WHATSAPP_TEMPLATE_LANGUAGE=en_US
+
+Never paste secrets into the website HTML, GitHub source, or this chat. Add them only in Render → Environment.
+
+The admin API allows only Firebase-verified email addresses listed in ADMIN_FIREBASE_EMAILS. The default in this build is samtazan@gmail.com. The customer website login remains Firebase Authentication.
