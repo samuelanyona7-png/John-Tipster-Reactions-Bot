@@ -5,3 +5,4 @@ Pillow
 psycopg2-binary
 python-multipart
 tzdata
+google-auth>=2.30,<3
