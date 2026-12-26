@@ -1,0 +1,43 @@
+PRIME TIPS EMPIRE — SIX-DIGIT EMAIL VERIFICATION (RESEND)
+
+WHAT THIS ADDS
+- Registration creates the Firebase account, then sends a six-digit code using Resend.
+- The user enters the code on the website.
+- Codes expire after 10 minutes and allow at most five incorrect attempts.
+- Resend is rate-limited to one code request per user every 60 seconds.
+- Verified status is recorded in the existing shared backend database and checked by protected website/payment APIs.
+- No Firebase service-account JSON is required. The code-based verification status is maintained by PRIME TIPS EMPIRE; it does not set Firebase's native emailVerified flag.
+- Existing Telegram bot handlers and reaction tables/logic are left intact.
+
+RENDER ENVIRONMENT VARIABLES (John-Tipster-Reactions-Bot service)
+1. RESEND_API_KEY = your Resend API key (keep it private; add it in Render Environment, never in GitHub or website JavaScript).
+2. RESEND_FROM_EMAIL = PRIME TIPS EMPIRE <verify@YOUR-VERIFIED-DOMAIN>
+   Replace the example address with a sender on a domain verified in Resend.
+3. FIREBASE_PROJECT_ID = time-711de (keep the existing correct value).
+4. Keep the existing WEBHOOK_SECRET / WEB_SESSION_SECRET and DATABASE_URL settings.
+
+RESEND DASHBOARD
+- Create/sign in to your Resend account.
+- Add the sending domain you control and complete the DNS verification records Resend provides.
+- Create an API key with permission to send email.
+- Put the API key and sender address in the Render service environment variables above.
+- Do not paste the API key into ChatGPT, GitHub, or index.html.
+
+DEPLOYMENT
+- Deploy Prime-Tips/index.html to the existing website repository/hosting.
+- Deploy John-Tipster-Reactions-Bot/main.py to the existing Render backend repository/service.
+- Keep each repository's other files and dependencies. The existing requirements-integration.txt remains google-auth[requests]>=2.30,<3; the Resend integration uses httpx already present in main.py and adds no new Python package.
+- If Render's Build Command currently installs requirements.txt, do not assume requirements-integration.txt is installed automatically. Keep your existing Build Command/dependency setup consistent with the files in that repository.
+- No Firebase security-rules change is required for the email-code API. Existing Firestore/Storage rules should remain as they are unless separately diagnosed.
+
+TEST
+1. Register with an email inbox you can access.
+2. Confirm a six-digit code arrives from your verified sender.
+3. Enter the correct code; the site should unlock the account.
+4. Test a wrong code, expired code, and resend cooldown.
+5. Sign out and sign back in; the verified status should persist.
+6. Try VIP checkout with an unverified account; the backend must reject it.
+7. Confirm an already verified existing Firebase account can still use the site.
+
+IMPORTANT
+This package has passed Python compilation and JavaScript syntax checks. Resend delivery, live Firebase token verification, database migrations on your Render database, and VIP checkout enforcement must be tested after deployment with your real Render and Resend configuration. The code is not live until those deployments and environment variables are configured.

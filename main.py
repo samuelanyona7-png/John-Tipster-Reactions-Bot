@@ -57,6 +57,8 @@ VIP_CHANNEL_ID = env_str("VIP_CHANNEL_ID")
 MAIN_CHANNEL_URL = env_str("MAIN_CHANNEL_URL", "https://t.me/+zqdXCEU7Q6YxZDc0")
 WEBHOOK_SECRET = env_str("WEBHOOK_SECRET")
 FIREBASE_PROJECT_ID = env_str("FIREBASE_PROJECT_ID", "time-711de")
+RESEND_API_KEY = env_str("RESEND_API_KEY")
+RESEND_FROM_EMAIL = env_str("RESEND_FROM_EMAIL")
 
 PAYHERO_AUTH_TOKEN = env_str("PAYHERO_AUTH_TOKEN")
 PAYHERO_API_USERNAME = env_str("PAYHERO_API_USERNAME")
@@ -412,6 +414,9 @@ def init_db():
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_web_users_firebase_uid ON web_users(firebase_uid) WHERE firebase_uid IS NOT NULL")
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_web_users_telegram_user ON web_users(telegram_user_id) WHERE telegram_user_id IS NOT NULL")
         db.execute("CREATE TABLE IF NOT EXISTS web_link_codes (code_hash TEXT PRIMARY KEY, web_user_id BIGINT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS web_email_verification_codes (firebase_uid TEXT PRIMARY KEY, email TEXT NOT NULL, code_hash TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)")
+        db.execute("CREATE TABLE IF NOT EXISTS web_email_verified_users (firebase_uid TEXT PRIMARY KEY, email TEXT NOT NULL, verified_at TEXT NOT NULL)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_web_email_verification_expiry ON web_email_verification_codes(expires_at)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_web_link_codes_expiry ON web_link_codes(expires_at)")
         db.execute("CREATE TABLE IF NOT EXISTS web_entitlements (web_user_id BIGINT PRIMARY KEY, plan TEXT NOT NULL, expires_at TEXT NOT NULL, is_lifetime INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS web_favorites (web_user_id BIGINT NOT NULL, match_id BIGINT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(web_user_id, match_id))")
@@ -7228,6 +7233,121 @@ def _firebase_bearer_user(request):
         raise HTTPException(401, "Your Firebase sign-in token could not be verified. Please sign out, sign in again, and retry.")
 
 
+def _pte_email_code_hash(uid, email, code):
+    pepper = env_str("WEB_SESSION_SECRET") or WEBHOOK_SECRET
+    if not pepper:
+        raise HTTPException(503, "Email verification security is not configured. Please contact the administrator.")
+    return hmac.new(pepper.encode(), f"{uid}:{email}:{code}".encode(), hashlib.sha256).hexdigest()
+
+
+def _pte_email_verification_claims(request):
+    header = request.headers.get("Authorization", "")
+    if not header.lower().startswith("bearer "):
+        raise HTTPException(401, "Please sign in to verify your email.")
+    token = header.split(" ", 1)[1].strip()
+    try:
+        from google.auth.transport.requests import Request as GoogleAuthRequest
+        from google.oauth2 import id_token as google_id_token
+        claims = google_id_token.verify_firebase_token(token, GoogleAuthRequest(), audience=FIREBASE_PROJECT_ID)
+        uid = str(claims.get("sub") or claims.get("user_id") or claims.get("uid") or "").strip()
+        email = str(claims.get("email") or "").strip().lower()
+        if not uid or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+            raise HTTPException(401, "Your signed-in account does not have a valid email address.")
+        return uid, email, claims
+    except HTTPException:
+        raise
+    except ImportError as exc:
+        raise HTTPException(503, "Firebase verification dependency is missing on the payment server.") from exc
+    except Exception as exc:
+        log.exception("Email verification token check failed: %s", exc)
+        raise HTTPException(401, "Your sign-in session expired. Please sign in again.")
+
+
+@app.get("/api/auth/email/status")
+async def pte_email_verification_status(request: Request):
+    uid, email, claims = _pte_email_verification_claims(request)
+    if claims.get("email_verified"):
+        return {"ok": True, "verified": True}
+    with connect_db() as db:
+        row = db.execute("SELECT email FROM web_email_verified_users WHERE firebase_uid=?", (uid,)).fetchone()
+    verified = bool(row and row["email"].lower() == email)
+    return {"ok": True, "verified": verified}
+
+
+@app.post("/api/auth/email/send-code")
+async def pte_send_email_verification_code(request: Request):
+    uid, email, claims = _pte_email_verification_claims(request)
+    if claims.get("email_verified"):
+        return {"ok": True, "already_verified": True}
+    if not RESEND_API_KEY or not RESEND_FROM_EMAIL:
+        raise HTTPException(503, "Email verification is not configured yet. Please contact the administrator.")
+    now = utcnow()
+    with connect_db() as db:
+        previous = db.execute("SELECT created_at FROM web_email_verification_codes WHERE firebase_uid=?", (uid,)).fetchone()
+        if previous:
+            try:
+                if (now - datetime.fromisoformat(previous["created_at"])).total_seconds() < 60:
+                    raise HTTPException(429, "Please wait one minute before requesting another code.")
+            except ValueError:
+                pass
+    code = f"{secrets.randbelow(1000000):06d}"
+    digest = _pte_email_code_hash(uid, email, code)
+    expires = (now + timedelta(minutes=10)).isoformat()
+    with connect_db() as db:
+        db.execute("INSERT INTO web_email_verification_codes(firebase_uid,email,code_hash,expires_at,created_at,attempts) VALUES(?,?,?,?,?,0) ON CONFLICT(firebase_uid) DO UPDATE SET email=excluded.email,code_hash=excluded.code_hash,expires_at=excluded.expires_at,created_at=excluded.created_at,attempts=0", (uid, email, digest, expires, now.isoformat()))
+    payload = {
+        "from": RESEND_FROM_EMAIL,
+        "to": [email],
+        "subject": "Your PRIME TIPS EMPIRE verification code",
+        "html": f"<div style='font-family:Arial,sans-serif;max-width:520px;margin:auto;padding:24px;color:#172033'><h2>PRIME TIPS EMPIRE</h2><p>Use this code to verify your email address:</p><div style='font-size:32px;font-weight:700;letter-spacing:8px;padding:18px;background:#f2f5fa;border-radius:10px;text-align:center'>{code}</div><p>This code expires in 10 minutes. Do not share it with anyone.</p><p>If you did not create this account, you can ignore this email.</p></div>"
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.post("https://api.resend.com/emails", headers={"Authorization": f"Bearer {RESEND_API_KEY}", "Content-Type": "application/json"}, json=payload)
+        if response.status_code >= 300:
+            log.error("Resend email send failed (%s): %s", response.status_code, response.text[:500])
+            raise HTTPException(502, "We could not send your verification code. Please try again shortly.")
+    except HTTPException:
+        raise
+    except Exception:
+        log.exception("Resend email delivery failed")
+        raise HTTPException(502, "Email delivery is temporarily unavailable. Please try again.")
+    return {"ok": True, "message": "A six-digit verification code has been sent to your email.", "expires_in": 600}
+
+
+@app.post("/api/auth/email/verify-code")
+async def pte_verify_email_code(request: Request):
+    uid, email, claims = _pte_email_verification_claims(request)
+    if claims.get("email_verified"):
+        return {"ok": True, "verified": True}
+    body = await request.json()
+    code = str(body.get("code") or "").strip()
+    if not re.fullmatch(r"\d{6}", code):
+        raise HTTPException(400, "Enter the six-digit code sent to your email.")
+    with connect_db() as db:
+        row = db.execute("SELECT email,code_hash,expires_at,attempts FROM web_email_verification_codes WHERE firebase_uid=?", (uid,)).fetchone()
+        if not row or row["email"].lower() != email:
+            raise HTTPException(400, "No active verification code was found. Request a new code.")
+        if int(row["attempts"] or 0) >= 5:
+            db.execute("DELETE FROM web_email_verification_codes WHERE firebase_uid=?", (uid,))
+            raise HTTPException(429, "Too many incorrect attempts. Request a new code.")
+        try:
+            expired = datetime.fromisoformat(row["expires_at"]) <= utcnow()
+        except Exception:
+            expired = True
+        if expired:
+            db.execute("DELETE FROM web_email_verification_codes WHERE firebase_uid=?", (uid,))
+            raise HTTPException(400, "Your code has expired. Request a new one.")
+        expected = _pte_email_code_hash(uid, email, code)
+        if not secrets.compare_digest(expected, row["code_hash"]):
+            db.execute("UPDATE web_email_verification_codes SET attempts=attempts+1 WHERE firebase_uid=?", (uid,))
+            raise HTTPException(400, "That code is incorrect. Please try again.")
+    with connect_db() as db:
+        db.execute("INSERT INTO web_email_verified_users(firebase_uid,email,verified_at) VALUES(?,?,?) ON CONFLICT(firebase_uid) DO UPDATE SET email=excluded.email,verified_at=excluded.verified_at", (uid, email, utcnow().isoformat()))
+        db.execute("DELETE FROM web_email_verification_codes WHERE firebase_uid=?", (uid,))
+    return {"ok": True, "verified": True, "message": "Email verified successfully. You can now access your account."}
+
+
 def _web_user(request):
     # Firebase bearer authentication is preferred for the main single-page website.
     if request.headers.get("Authorization", "").lower().startswith("bearer "):
@@ -8112,7 +8232,12 @@ def _pte_verified_firebase_claims(request: Request):
             raise HTTPException(503, "Firebase sign-in verification is not installed on the payment server. Please contact the administrator.") from exc
         claims = google_id_token.verify_firebase_token(token, GoogleAuthRequest(), audience=FIREBASE_PROJECT_ID)
         if not claims.get("email_verified"):
-            raise HTTPException(403, "Verify your email address before using this feature.")
+            uid = str(claims.get("sub") or claims.get("user_id") or claims.get("uid") or "").strip()
+            email = str(claims.get("email") or "").strip().lower()
+            with connect_db() as db:
+                verified = db.execute("SELECT email FROM web_email_verified_users WHERE firebase_uid=?", (uid,)).fetchone() if uid else None
+            if not verified or verified["email"].lower() != email:
+                raise HTTPException(403, "Enter the email verification code before using this feature.")
         return claims
     except HTTPException:
         raise

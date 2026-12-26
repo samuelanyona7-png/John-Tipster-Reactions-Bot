@@ -1,0 +1,67 @@
+PRIME TIPS EMPIRE — FINAL WEBSITE / SHARED BACKEND INTEGRATION PACKAGE
+
+FILES
+1) Prime-Tips/index.html
+   Upload this to the root of the Prime-Tips website repository, replacing its current index.html.
+
+2) John-Tipster-Reactions-Bot/main.py
+   Upload this to the root of the John-Tipster-Reactions-Bot repository, replacing its current main.py.
+   This is the complete main.py supplied for this integration, with additive website payment routes and clearer Firebase token diagnostics. Existing Telegram bot handlers and reactions code are retained from the supplied file.
+
+3) requirements-integration.txt (included in both folders)
+   Contains the additional Firebase token verification dependency:
+       google-auth[requests]>=2.30,<3
+
+IMPORTANT: DO NOT replace the existing requirements.txt with requirements-integration.txt.
+Keep every existing dependency. In the Render service that runs John-Tipster-Reactions-Bot, use a Build Command that installs BOTH files, for example:
+    pip install -r requirements.txt && pip install -r requirements-integration.txt
+If the repository's existing dependency file has a different name, use that exact name in the first command. If the service already has a longer Build Command, preserve its other steps and append the second pip install.
+
+SHARED BACKEND
+The website is configured to call:
+    https://john-tipster-reactions-bot.onrender.com
+This keeps website PayHero orders and VIP entitlements in the same backend database used by the Telegram bot. Do not create a second Render backend for the website unless you intentionally migrate the shared database and payment callbacks.
+
+RENDER SERVICE SETTINGS
+- Root Directory: the folder containing the bot's main.py and dependency files (normally blank/root).
+- Start Command: preserve the current working bot start command. If it is the standard FastAPI entrypoint, use:
+      uvicorn main:app --host 0.0.0.0 --port $PORT
+- Environment variable FIREBASE_PROJECT_ID must be:
+      time-711de
+- ADMIN_FIREBASE_EMAILS should include the admin email, for example:
+      samtazan@gmail.com
+- CORS_ORIGINS must include the website's actual origin(s), including:
+      https://primetips.site,https://www.primetips.site
+  Preserve any other origins already used by the bot.
+
+PAYMENTS AND PRIVATE WHATSAPP ALERTS
+The existing PayHero credentials/callback settings and CryptAPI wallet configuration must remain configured in the shared Render service. Do not paste credentials into GitHub files or this guide.
+For private WhatsApp alerts, configure these Render environment variables using values from Meta WhatsApp Cloud API:
+- WHATSAPP_ACCESS_TOKEN
+- WHATSAPP_PHONE_NUMBER_ID
+Optionally configure WHATSAPP_GRAPH_VERSION and WHATSAPP_TEMPLATE_NAME / WHATSAPP_TEMPLATE_LANGUAGE if your Meta account requires an approved template. Then sign into the website as the admin and set the private recipient number in the VIP admin settings. Customers are not shown that recipient number.
+
+FIREBASE
+The website Firebase project and backend project ID must both remain time-711de. The browser obtains its own Firebase ID token after the user signs in; do not manually create or paste tokens. No Firebase service-account JSON is required by this verification approach.
+The backend verifies tokens server-side. Do not weaken Firestore or Storage rules to try to fix a Python missing-module error. Storage rules must still allow an authenticated user to upload only to their own crypto-proofs/{uid}/ path and allow only the admin to read submitted proofs.
+
+DEPLOY ORDER
+1. Back up both GitHub repositories.
+2. Update the Prime-Tips repository's index.html.
+3. Update John-Tipster-Reactions-Bot's main.py and add requirements-integration.txt.
+4. Update the Render Build Command to install the existing requirements file AND requirements-integration.txt.
+5. Deploy the existing John-Tipster-Reactions-Bot Render service.
+6. Deploy the website repository using its existing hosting method.
+7. Sign into the website and test VIP account loading, then a low-value/test PayHero checkout. Do not use a real payment until PayHero callback confirmation is visible.
+8. Test crypto by creating an intent; only approve after checking the transaction independently and the uploaded proof. A screenshot or client-submitted hash alone is not blockchain confirmation.
+9. Test WhatsApp only after Meta credentials and the admin recipient number are configured.
+
+VERIFICATION / LIMITATIONS
+- Python syntax check passed.
+- Website JavaScript module syntax check passed.
+- The Firebase token, PayHero STK push/callback, CryptAPI provider callback, Firebase Storage rules, and WhatsApp delivery cannot be live-tested from this packaging environment. They must be tested after deployment with your actual provider credentials and Firebase rules.
+- The package does not contain your existing requirements.txt because it was not supplied. Preserve it and install the integration dependency alongside it.
+- Do not delete or reset the existing Render database or persistent disk. The website uses the shared web_orders / web_entitlements tables and linked Telegram subscription records.
+
+SIX-DIGIT EMAIL VERIFICATION
+See RESEND_EMAIL_VERIFICATION_SETUP.txt. Configure RESEND_API_KEY and RESEND_FROM_EMAIL on the John-Tipster-Reactions-Bot Render service before testing registration. The code verification is stored in the shared backend database and is enforced server-side for protected website/payment routes. No Firebase service-account JSON is needed for this code-based flow.
