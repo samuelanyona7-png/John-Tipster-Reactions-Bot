@@ -419,6 +419,26 @@ def init_db():
         db.execute("CREATE INDEX IF NOT EXISTS idx_web_email_verification_expiry ON web_email_verification_codes(expires_at)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_web_link_codes_expiry ON web_link_codes(expires_at)")
         db.execute("CREATE TABLE IF NOT EXISTS web_entitlements (web_user_id BIGINT PRIMARY KEY, plan TEXT NOT NULL, expires_at TEXT NOT NULL, is_lifetime INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)")
+        # Separate paid access for the PRIME FX PRO and PRIME DERIV divisions.
+        # These records are independent of Football VIP web_entitlements.
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS product_entitlements ("
+            "web_user_id BIGINT NOT NULL, product_key TEXT NOT NULL, plan TEXT NOT NULL, "
+            "expires_at TEXT NOT NULL, updated_at TEXT NOT NULL, "
+            "PRIMARY KEY(web_user_id, product_key))"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS product_orders ("
+            "external_ref TEXT PRIMARY KEY, web_user_id BIGINT NOT NULL, email TEXT NOT NULL, "
+            "product_key TEXT NOT NULL, plan TEXT NOT NULL, amount INTEGER NOT NULL, "
+            "days INTEGER NOT NULL, phone TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING', "
+            "payhero_reference TEXT, checkout_id TEXT, mpesa_receipt TEXT, "
+            "created_at TEXT NOT NULL, paid_at TEXT)"
+        )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_product_orders_user_created "
+            "ON product_orders(web_user_id, created_at)"
+        )
         db.execute("CREATE TABLE IF NOT EXISTS web_favorites (web_user_id BIGINT NOT NULL, match_id BIGINT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(web_user_id, match_id))")
         db.execute("CREATE INDEX IF NOT EXISTS idx_web_favorites_user_created ON web_favorites(web_user_id, created_at)")
         db.execute("CREATE TABLE IF NOT EXISTS web_orders (external_ref TEXT PRIMARY KEY, web_user_id BIGINT NOT NULL, email TEXT NOT NULL, plan TEXT NOT NULL, amount INTEGER NOT NULL, days INTEGER NOT NULL, phone TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING', payhero_reference TEXT, checkout_id TEXT, mpesa_receipt TEXT, created_at TEXT NOT NULL, paid_at TEXT)")
@@ -629,6 +649,8 @@ def claim_payment_reference(db, provider_reference, external_ref, user_id):
         ("orders", "payhero_reference", "external_ref"),
         ("web_orders", "mpesa_receipt", "external_ref"),
         ("web_orders", "payhero_reference", "external_ref"),
+        ("product_orders", "mpesa_receipt", "external_ref"),
+        ("product_orders", "payhero_reference", "external_ref"),
         ("wallet_transactions", "provider_ref", "tx_ref"),
         ("vip_flexible_payments", "provider_transaction_ref", "external_ref"),
         ("vip_flexible_payments", "payhero_reference", "external_ref"),
@@ -2884,6 +2906,150 @@ async def finalize_paid_order(order, verified=None, callback_data=None, manual_a
     return "PAID"
 
 
+def _pte_product_config(product_key):
+    products = {
+        "prime_fx_pro": {
+            "title": "PRIME FX PRO",
+            "price_env": "PRIME_FX_PRO_MONTHLY_PRICE_KES",
+            "days_env": "PRIME_FX_PRO_SUBSCRIPTION_DAYS",
+        },
+        "prime_deriv": {
+            "title": "PRIME DERIV",
+            "price_env": "PRIME_DERIV_MONTHLY_PRICE_KES",
+            "days_env": "PRIME_DERIV_SUBSCRIPTION_DAYS",
+        },
+    }
+    return products.get(str(product_key or "").strip().lower())
+
+
+def _pte_product_price(product_key):
+    config = _pte_product_config(product_key)
+    if not config:
+        return 0
+    try:
+        return max(0, int(env_str(config["price_env"], "0") or "0"))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _pte_product_days(product_key):
+    config = _pte_product_config(product_key)
+    if not config:
+        return 30
+    try:
+        return max(1, min(3650, int(env_str(config["days_env"], "30") or "30")))
+    except (TypeError, ValueError):
+        return 30
+
+
+def _pte_product_access_row(db, web_user_id, product_key, now=None):
+    row = db.execute(
+        "SELECT plan,expires_at,updated_at FROM product_entitlements "
+        "WHERE web_user_id=? AND product_key=?",
+        (int(web_user_id), str(product_key)),
+    ).fetchone()
+    if not row:
+        return {"active": False, "plan": None, "expires_at": None, "remaining_seconds": 0}
+    now = now or utcnow()
+    expiry = parse_utc(row["expires_at"])
+    active = bool(expiry and expiry > now)
+    return {
+        "active": active,
+        "plan": row["plan"],
+        "expires_at": row["expires_at"],
+        "remaining_seconds": max(0, int((expiry - now).total_seconds())) if expiry else 0,
+    }
+
+
+async def process_web_product_payhero_callback(payload):
+    data = payload.get("response") if isinstance(payload.get("response"), dict) else payload
+    ext_ref = data.get("ExternalReference") or data.get("external_reference") or payload.get("external_reference")
+    cid = data.get("CheckoutRequestID") or data.get("checkout_request_id") or payload.get("CheckoutRequestID")
+    ph_ref = data.get("reference") or payload.get("reference")
+    with connect_db() as db:
+        order = db.execute(
+            "SELECT * FROM product_orders WHERE external_ref=? OR checkout_id=? OR payhero_reference=?",
+            (ext_ref or "", cid or "", ph_ref or ""),
+        ).fetchone()
+    if not order:
+        return False
+    if order["status"] == "PAID":
+        return True
+    if not order["payhero_reference"]:
+        return True
+
+    verified = await verify_payhero_transaction(order["payhero_reference"])
+    verified_status = _extract_payhero_status(verified)
+    if data.get("Amount") is not None:
+        try:
+            callback_amount = Decimal(str(data["Amount"]))
+            if not callback_amount.is_finite() or callback_amount != Decimal(str(order["amount"])):
+                log.warning("Product PayHero amount mismatch for %s", order["external_ref"])
+                return True
+        except (InvalidOperation, ValueError, TypeError):
+            log.warning("Product PayHero supplied invalid amount for %s", order["external_ref"])
+            return True
+
+    if verified_status not in ("SUCCESS", "COMPLETED", "PAID"):
+        if verified_status in ("FAILED", "CANCELLED", "CANCELED", "EXPIRED"):
+            with connect_db() as db:
+                db.execute(
+                    "UPDATE product_orders SET status='FAILED' "
+                    "WHERE external_ref=? AND status='PENDING'",
+                    (order["external_ref"],),
+                )
+        return True
+
+    vn = verified.get("data") if isinstance(verified.get("data"), dict) else {}
+    receipt = (
+        verified.get("provider_reference") or verified.get("transaction_reference")
+        or vn.get("provider_reference") or data.get("MpesaReceiptNumber")
+        or data.get("MPESA_Reference")
+    )
+    now = utcnow()
+    with connect_db() as db:
+        if not claim_payment_reference(
+            db, receipt or order["payhero_reference"],
+            order["external_ref"], int(order["web_user_id"])
+        ):
+            return True
+        changed = db.execute(
+            "UPDATE product_orders SET status='PAID',mpesa_receipt=?,paid_at=? "
+            "WHERE external_ref=? AND status='PENDING'",
+            (receipt, now.isoformat(), order["external_ref"]),
+        ).rowcount
+        if changed:
+            current = db.execute(
+                "SELECT expires_at FROM product_entitlements "
+                "WHERE web_user_id=? AND product_key=?",
+                (order["web_user_id"], order["product_key"]),
+            ).fetchone()
+            current_expiry = parse_utc(current["expires_at"]) if current else None
+            base = current_expiry if current_expiry and current_expiry > now else now
+            expiry = (base + timedelta(days=int(order["days"]))).isoformat()
+            db.execute(
+                "INSERT INTO product_entitlements(web_user_id,product_key,plan,expires_at,updated_at) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(web_user_id,product_key) DO UPDATE SET "
+                "plan=excluded.plan,expires_at=excluded.expires_at,updated_at=excluded.updated_at",
+                (order["web_user_id"], order["product_key"], order["plan"], expiry, now.isoformat()),
+            )
+    if changed:
+        log.info(
+            "Product subscription activated: product=%s user=%s ref=%s",
+            order["product_key"], order["web_user_id"], order["external_ref"]
+        )
+        try:
+            await _pte_whatsapp_send(
+                f"PRIME TIPS EMPIRE — PRODUCT PAYMENT CONFIRMED\n"
+                f"Customer: {order['email']}\nProduct: {order['product_key']}\n"
+                f"Amount: KES {order['amount']}\nReceipt: {receipt or 'N/A'}\n"
+                f"Reference: {order['external_ref']}"
+            )
+        except Exception:
+            log.exception("Could not send product payment WhatsApp notification")
+    return True
+
+
 async def process_web_payhero_callback(payload):
     data = payload.get("response") if isinstance(payload.get("response"), dict) else payload
     ext_ref = data.get("ExternalReference") or data.get("external_reference") or payload.get("external_reference")
@@ -2962,6 +3128,9 @@ async def process_payhero_callback(payload):
     cid = data.get("CheckoutRequestID") or data.get("checkout_request_id") or payload.get("CheckoutRequestID")
     ph_ref = data.get("reference") or payload.get("reference")
     order = None
+    handled_product = await process_web_product_payhero_callback(payload)
+    if handled_product:
+        return
     handled_web = await process_web_payhero_callback(payload)
     if handled_web:
         return
@@ -7563,6 +7732,143 @@ async def web_vip_predictions(request: Request):
             raise HTTPException(403, "An active VIP subscription is required.")
         picks = db.execute("SELECT id,match_name,market,tip,odds,match_date,kickoff_time,result FROM matches WHERE tier='VIP' AND publish_status='PUBLISHED' ORDER BY id DESC LIMIT 30").fetchall()
     return {"vip_predictions": [dict(x) for x in picks]}
+
+
+@app.get("/api/products/catalog")
+async def web_product_catalog(request: Request):
+    user = _web_user(request)
+    if not user:
+        raise HTTPException(401, "Please sign in.")
+    products = []
+    with connect_db() as db:
+        for key in ("prime_fx_pro", "prime_deriv"):
+            config = _pte_product_config(key)
+            access = _pte_product_access_row(db, user["id"], key)
+            price = _pte_product_price(key)
+            products.append({
+                "product": key,
+                "title": config["title"],
+                "demo": {"available": True, "type": "limited_demo"},
+                "live": {
+                    "available": bool(price > 0 and access["active"]),
+                    "subscription_configured": price > 0,
+                    "price_kes": price if price > 0 else None,
+                    "duration_days": _pte_product_days(key),
+                    **access,
+                },
+            })
+    return {"products": products}
+
+
+@app.get("/api/products/access")
+async def web_product_access(request: Request):
+    user = _web_user(request)
+    if not user:
+        raise HTTPException(401, "Please sign in.")
+    with connect_db() as db:
+        fx = _pte_product_access_row(db, user["id"], "prime_fx_pro")
+        deriv = _pte_product_access_row(db, user["id"], "prime_deriv")
+    return {
+        "prime_fx_pro": {"demo": True, "live": fx},
+        "prime_deriv": {"demo": True, "live": deriv},
+        "football_vip_is_separate": True,
+    }
+
+
+@app.post("/api/products/checkout")
+async def web_product_checkout(request: Request):
+    user = _web_user(request)
+    if not user:
+        raise HTTPException(401, "Sign in before subscribing.")
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid checkout request.")
+    product_key = str(data.get("product", "")).strip().lower()
+    config = _pte_product_config(product_key)
+    if not config:
+        raise HTTPException(400, "Choose PRIME FX PRO or PRIME DERIV.")
+    price = _pte_product_price(product_key)
+    days = _pte_product_days(product_key)
+    if price <= 0:
+        raise HTTPException(
+            503,
+            "This product's live subscription price has not been configured by the administrator yet."
+        )
+    phone = re.sub(r"[\s+()-]", "", str(data.get("phone", "")))
+    if phone.startswith("0") and len(phone) == 10:
+        phone = "254" + phone[1:]
+    if not re.fullmatch(r"254[17]\d{8}", phone):
+        raise HTTPException(400, "Enter a valid Kenyan M-Pesa number, e.g. 07XXXXXXXX.")
+    channel = get_setting("payhero_channel_id", PAYHERO_CHANNEL_ID)
+    if not str(channel or "").isdigit() or not (
+        PAYHERO_AUTH_TOKEN or (PAYHERO_API_USERNAME and PAYHERO_API_PASSWORD)
+    ):
+        raise HTTPException(503, "M-Pesa checkout is not configured yet. Contact the administrator.")
+
+    ref = ("PTEFX" if product_key == "prime_fx_pro" else "PTEDV") + secrets.token_hex(7).upper()
+    plan = product_key + "_live_" + str(days) + "d"
+    with connect_db() as db:
+        db.execute(
+            "INSERT INTO product_orders(external_ref,web_user_id,email,product_key,plan,amount,days,phone,status,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,'PENDING',?)",
+            (ref, user["id"], user["email"], product_key, plan, price, days, phone, utcnow().isoformat()),
+        )
+    payload = {
+        "amount": price,
+        "phone_number": phone,
+        "channel_id": int(channel),
+        "provider": "m-pesa",
+        "external_reference": ref,
+        "customer_name": user["email"][:40],
+        "callback_url": PAYHERO_CALLBACK_URL or (PUBLIC_URL.rstrip("/") + "/payhero/callback"),
+    }
+    if PAYHERO_CREDENTIAL_ID:
+        payload["credential_id"] = PAYHERO_CREDENTIAL_ID
+    try:
+        response = await (await get_http()).post(
+            PAYHERO_URL + "/payments", headers=payhero_headers(), json=payload
+        )
+        result = response.json() if "application/json" in response.headers.get("content-type", "") else {}
+        if response.status_code >= 400 or not result.get("reference"):
+            raise RuntimeError("PayHero did not return a payment reference")
+        with connect_db() as db:
+            db.execute(
+                "UPDATE product_orders SET payhero_reference=?,checkout_id=? WHERE external_ref=?",
+                (result.get("reference"), result.get("CheckoutRequestID") or result.get("checkout_request_id"), ref),
+            )
+        return {"ok": True, "reference": ref, "product": product_key, "amount_kes": price}
+    except Exception:
+        log.exception("Product PayHero checkout failed (%s)", ref)
+        with connect_db() as db:
+            db.execute(
+                "UPDATE product_orders SET status='FAILED' WHERE external_ref=? AND status='PENDING'",
+                (ref,),
+            )
+        raise HTTPException(502, "Could not start M-Pesa checkout. Please try again.")
+
+
+@app.post("/api/products/order-status")
+async def web_product_order_status(request: Request):
+    user = _web_user(request)
+    if not user:
+        raise HTTPException(401, "Please sign in.")
+    data = await request.json()
+    ref = str(data.get("reference", "")).strip()
+    with connect_db() as db:
+        order = db.execute(
+            "SELECT status,product_key,amount FROM product_orders "
+            "WHERE external_ref=? AND web_user_id=?",
+            (ref, user["id"]),
+        ).fetchone()
+    if not order:
+        raise HTTPException(404, "Product order not found.")
+    return {
+        "status": order["status"],
+        "product": order["product_key"],
+        "amount_kes": order["amount"],
+        "reference": ref,
+    }
 
 
 @app.get("/api/web/packages")
