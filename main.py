@@ -428,6 +428,12 @@ def init_db():
             "PRIMARY KEY(web_user_id, product_key))"
         )
         db.execute(
+            "CREATE TABLE IF NOT EXISTS pfx_chat_messages ("
+            "id %s, web_user_id BIGINT NOT NULL, author_name TEXT NOT NULL, "
+            "message TEXT NOT NULL, created_at TEXT NOT NULL, is_hidden INTEGER NOT NULL DEFAULT 0)" % pk
+        )
+        db.execute("CREATE INDEX IF NOT EXISTS idx_pfx_chat_created ON pfx_chat_messages(id, is_hidden)")
+        db.execute(
             "CREATE TABLE IF NOT EXISTS product_orders ("
             "external_ref TEXT PRIMARY KEY, web_user_id BIGINT NOT NULL, email TEXT NOT NULL, "
             "product_key TEXT NOT NULL, plan TEXT NOT NULL, amount INTEGER NOT NULL, "
@@ -7773,6 +7779,60 @@ async def web_product_access(request: Request):
         "prime_deriv": {"demo": True, "live": deriv},
         "football_vip_is_separate": True,
     }
+
+
+@app.get("/api/pfx/chat")
+async def pfx_chat_read(request: Request, after_id: int = Query(0, ge=0)):
+    user = _web_user(request)
+    if not user:
+        raise HTTPException(401, "Sign in to join the PRIME FX PRO trading chat.")
+    with connect_db() as db:
+        if after_id > 0:
+            rows = db.execute(
+                "SELECT id,author_name,message,created_at FROM pfx_chat_messages "
+                "WHERE is_hidden=0 AND id>? ORDER BY id ASC LIMIT 60", (after_id,)
+            ).fetchall()
+        else:
+            rows = db.execute(
+                "SELECT id,author_name,message,created_at FROM pfx_chat_messages "
+                "WHERE is_hidden=0 ORDER BY id DESC LIMIT 60"
+            ).fetchall()
+            rows = list(reversed(rows))
+    return {"messages": [dict(row) for row in rows], "server_time": utcnow().isoformat()}
+
+
+@app.post("/api/pfx/chat")
+async def pfx_chat_send(request: Request):
+    user = _web_user(request)
+    if not user:
+        raise HTTPException(401, "Sign in to send messages in PRIME FX PRO chat.")
+    try:
+        data = await request.json()
+        message = str(data.get("message", "")).strip()
+    except Exception:
+        raise HTTPException(400, "Invalid chat message.")
+    if not message or len(message) > 500:
+        raise HTTPException(400, "Messages must contain 1–500 characters.")
+    # Basic per-account cooldown to reduce spam.
+    with connect_db() as db:
+        last = db.execute(
+            "SELECT created_at FROM pfx_chat_messages WHERE web_user_id=? ORDER BY id DESC LIMIT 1",
+            (int(user["id"]),)
+        ).fetchone()
+        if last:
+            last_at = parse_utc(last["created_at"])
+            if last_at and (utcnow() - last_at).total_seconds() < 2:
+                raise HTTPException(429, "Please wait a moment before sending another message.")
+        email = str(user["email"] or "trader").strip().lower()
+        local = email.split("@", 1)[0][:2] if "@" in email else "tr"
+        author_name = f"Trader {local.upper()}***"
+        created_at = utcnow().isoformat()
+        mid = insert_returning_id(
+            db,
+            "INSERT INTO pfx_chat_messages(web_user_id,author_name,message,created_at) VALUES(?,?,?,?)",
+            (int(user["id"]), author_name, message, created_at)
+        )
+    return {"ok": True, "message": {"id": mid, "author_name": author_name, "message": message, "created_at": created_at}}
 
 
 @app.post("/api/products/checkout")
